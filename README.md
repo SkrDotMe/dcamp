@@ -4,6 +4,8 @@ A fast music player for the Linux terminal, written in plain C11. It draws its
 own interface with ANSI escape codes and compiles every audio library from
 source, so there is nothing to install besides the program itself.
 
+![Main view: folders, play queue and spectrum, Midnight theme](docs/screenshots/main.png)
+
 - **Formats:** MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF
 - **Gapless playback** between tracks with the same sample rate
 - **File browser, play queue and playlists** side by side, with marking,
@@ -14,6 +16,15 @@ source, so there is nothing to install besides the program itself.
 - **Keyboard and mouse**, Unicode file names, terminals from 24x8 upwards
 - **Light:** about 1-2 % of one CPU core with a visualizer running, none while
   paused, and around 10 MB of memory
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
+| ![Fire](docs/screenshots/fire.png) Full-screen fire, "Ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "Synthwave" theme |
+
+Captured in Windows Terminal running Ubuntu. The artists and tracks are made up.
 
 ## Build and install
 
