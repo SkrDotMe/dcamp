@@ -13,6 +13,8 @@
 
 #include "app.h"
 #include "decoder.h"
+#include "mpris.h"
+#include "remote.h"
 #include "tags.h"
 
 static void usage(FILE *f)
@@ -26,14 +28,31 @@ static void usage(FILE *f)
           "  -v, --visualizer NAME   visualizer style\n"
           "  -f, --fps N             visualizer frames per second, 5 to 60 (default 30)\n"
           "  -c, --color MODE        auto, true, 256, 16 or none\n"
+          "  -g, --replaygain MODE   even out loudness by album (default), track or off\n"
+          "      --library DIR       music folder for the search, remembered\n"
           "  -n, --null-output       play silently, without a sound device\n"
           "  -l, --list              list themes and visualizers\n"
           "  -p, --probe FILE ...    print information about files and test decoding\n"
           "  -h, --help              show this help\n"
           "  -V, --version           show the version\n"
           "\n"
+          "Control of the player that is already running:\n"
+          "\n"
+          "      --play, --pause, --toggle, --stop, --next, --prev, --quit\n"
+          "      --seek [+|-]TIME    go to a time or jump, such as 1:30, +10 or -5\n"
+          "      --volume [+|-]N     set or change the volume in percent\n"
+          "      --add FILE ...      add files, folders or playlists to its queue\n"
+          "      --status            print what is playing, one key=value per line\n"
+          "\n"
           "Press ? inside the program for all keys.\n",
           f);
+}
+
+static void print_loudness(const char *of, float gain, float peak)
+{
+    printf("  gain      %+.2f dB for the %s", gain, of);
+    if (peak > 0) printf(", peak %.3f", peak);
+    puts("");
 }
 
 static int probe(char **files, int n)
@@ -63,6 +82,8 @@ static int probe(char **files, int n)
         if (t.title) printf("  title     %s\n", t.title);
         if (t.artist) printf("  artist    %s\n", t.artist);
         if (t.album) printf("  album     %s\n", t.album);
+        if (t.loud.has_track) print_loudness("track", t.loud.track_gain, t.loud.track_peak);
+        if (t.loud.has_album) print_loudness("album", t.loud.album_gain, t.loud.album_peak);
         printf("  decoding  %.0f x real time\n", spent > 0 ? len / spent : 0.0);
         decoder_close(d);
         tags_free(&t);
@@ -107,13 +128,18 @@ static void run(int sig_fd)
         int timeout = next_timeout(next_frame, animate);
         if (esc_wait) timeout = timeout < 0 ? 25 : MIN(timeout, 25);
 
-        struct pollfd p[] = {
+        struct pollfd p[5 + 1 + REMOTE_FDS] = {
             {STDIN_FILENO, POLLIN, 0},
             {sig_fd, POLLIN, 0},
             {player_event_fd(), POLLIN, 0},
             {worker_event_fd(), POLLIN, 0},
+            {library_event_fd(), POLLIN, 0},
         };
-        if (poll(p, LEN(p), timeout) < 0 && errno != EINTR) break;
+        int n = 5, bus = n;
+        n += mpris_fds(p + n);
+        int remote = n;
+        n += remote_fds(p + n);
+        if (poll(p, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
 
         if (p[1].revents) {
             struct signalfd_siginfo si;
@@ -127,6 +153,7 @@ static void run(int sig_fd)
         }
         if (p[2].revents) drain(p[2].fd);
         if (p[3].revents) drain(p[3].fd);
+        if (p[4].revents) drain(p[4].fd);
         if (p[0].revents && !term_read()) break;
 
         bool flush_esc = esc_wait && !p[0].revents;
@@ -137,7 +164,13 @@ static void run(int sig_fd)
         }
         esc_wait = term_input_pending();
 
+        bool asked = false;
+        for (int i = remote; i < n; i++) asked |= p[i].revents != 0;
+        app_sync_views();
+        if (asked) remote_poll();
+        if (bus < remote && p[bus].revents) mpris_poll();
         app_poll();
+        mpris_update();
         uint64_t now = now_ns();
         if ((long)A.st.position != shown) A.dirty = true;
         if (!A.dirty && !(animate && now >= next_frame)) continue;
@@ -150,6 +183,15 @@ static void run(int sig_fd)
     }
 }
 
+/* Options without a short form. Those from OPT_PLAY on address a player that
+ * is already running. */
+enum {
+    OPT_LIBRARY = 256, OPT_PLAY, OPT_PAUSE, OPT_TOGGLE, OPT_STOP, OPT_NEXT, OPT_PREV, OPT_QUIT, OPT_SEEK,
+    OPT_VOLUME, OPT_STATUS, OPT_ADD,
+};
+static const char *const remote_names[] = {"play", "pause", "toggle", "stop",   "next",  "previous",
+                                           "quit", "seek",  "volume", "status", "add"};
+
 int main(int argc, char **argv)
 {
     static const struct option options[] = {
@@ -157,12 +199,20 @@ int main(int argc, char **argv)
         {"fps", required_argument, 0, 'f'},   {"color", required_argument, 0, 'c'},
         {"null-output", no_argument, 0, 'n'}, {"list", no_argument, 0, 'l'},
         {"probe", no_argument, 0, 'p'},       {"help", no_argument, 0, 'h'},
-        {"version", no_argument, 0, 'V'},     {0, 0, 0, 0},
+        {"version", no_argument, 0, 'V'},     {"replaygain", required_argument, 0, 'g'},
+        {"library", required_argument, 0, OPT_LIBRARY},
+        {"play", no_argument, 0, OPT_PLAY},   {"pause", no_argument, 0, OPT_PAUSE},
+        {"toggle", no_argument, 0, OPT_TOGGLE}, {"stop", no_argument, 0, OPT_STOP},
+        {"next", no_argument, 0, OPT_NEXT},   {"prev", no_argument, 0, OPT_PREV},
+        {"quit", no_argument, 0, OPT_QUIT},   {"seek", required_argument, 0, OPT_SEEK},
+        {"volume", required_argument, 0, OPT_VOLUME}, {"status", no_argument, 0, OPT_STATUS},
+        {"add", no_argument, 0, OPT_ADD},     {0, 0, 0, 0},
     };
     setlocale(LC_CTYPE, "");
-    const char *theme_name = NULL, *vis = NULL;
-    int fps = 0;
-    bool null_output = false;
+    const char *theme_name = NULL, *vis = NULL, *library = NULL;
+    int fps = 0, gain = -1;
+    bool null_output = false, add = false;
+    strlist commands = {0};
     color_mode colors = term_detect_colors();
 
     char *config = dir_config(), *themes = path_join(config, "themes");
@@ -170,7 +220,7 @@ int main(int argc, char **argv)
     free(themes);
     free(config);
 
-    for (int c; (c = getopt_long(argc, argv, "t:v:f:c:nlphV", options, NULL)) != -1;) {
+    for (int c; (c = getopt_long(argc, argv, "t:v:f:c:g:nlphV", options, NULL)) != -1;) {
         switch (c) {
         case 't': theme_name = optarg; break;
         case 'v': vis = optarg; break;
@@ -195,8 +245,44 @@ int main(int argc, char **argv)
         case 'p': return probe(argv + optind, argc - optind);
         case 'h': usage(stdout); return 0;
         case 'V': puts(APP_NAME " " APP_VERSION); return 0;
-        default: usage(stderr); return 2;
+        case 'g':
+            gain = !strcmp(optarg, "off") ? GAIN_OFF : !strcmp(optarg, "track") ? GAIN_TRACK
+                   : !strcmp(optarg, "album") ? GAIN_ALBUM : -1;
+            if (gain < 0) {
+                fprintf(stderr, APP_NAME ": unknown ReplayGain mode '%s'\n", optarg);
+                return 2;
+            }
+            break;
+        case OPT_LIBRARY: library = optarg; break;
+        case OPT_ADD: add = true; break;
+        case OPT_SEEK:
+        case OPT_VOLUME: strlist_push(&commands, xasprintf("%s %s", remote_names[c - OPT_PLAY], optarg)); break;
+        default:
+            if (c < OPT_PLAY) {
+                usage(stderr);
+                return 2;
+            }
+            strlist_push(&commands, xstrdup(remote_names[c - OPT_PLAY]));
+            break;
         }
+    }
+    if (add || commands.n) {
+        if (add != (optind < argc)) {
+            fputs(add ? APP_NAME ": --add needs files\n" : APP_NAME ": files need --add here\n", stderr);
+            return 2;
+        }
+        for (int i = optind; i < argc; i++) {
+            char *path = path_normalize(argv[i], NULL);
+            strlist_push(&commands, xasprintf("add %s", path));
+            free(path);
+        }
+        int code = remote_send(&commands);
+        strlist_free(&commands);
+        return code;
+    }
+    if (library && !path_is_dir(library)) {
+        fprintf(stderr, APP_NAME ": not a folder: %s\n", library);
+        return 2;
     }
     if (theme_name && theme_find(theme_name) < 0) {
         fprintf(stderr, APP_NAME ": unknown theme '%s' (see --list)\n", theme_name);
@@ -222,8 +308,10 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     int sig_fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
 
+    remote_init(); /* changes the umask for a moment, so before any thread */
     app_init();
     worker_init();
+    library_init();
     if (sig_fd < 0 || !player_init(null_output)) {
         fputs(APP_NAME ": cannot start the player\n", stderr);
         return 1;
@@ -232,6 +320,13 @@ int main(int argc, char **argv)
     if (theme_name) theme_select(theme_find(theme_name));
     if (vis) A.vis = (vis_mode)vis_find(vis);
     if (fps) A.fps = CLAMP(fps, 5, 60);
+    if (gain >= 0) player_set_gain_mode(A.gain = (gain_mode)gain);
+    if (library) {
+        char *full = path_normalize(library, NULL); /* relative to the shell, not to the last folder */
+        app_set_library(full);
+        free(full);
+    }
+    mpris_init();
     if (optind < argc) {
         strlist l = {0};
         for (int i = optind; i < argc; i++) strlist_push(&l, path_normalize(argv[i], NULL));
@@ -252,7 +347,10 @@ int main(int argc, char **argv)
     term_close();
     if (saved_err >= 0) dup2(saved_err, STDERR_FILENO);
     app_save_state();
+    remote_shutdown();
+    mpris_shutdown();
     worker_shutdown();
+    library_shutdown();
     player_shutdown();
     app_free();
     return 0;

@@ -1,5 +1,6 @@
 #include "tags.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,42 @@ static void set_text(char **dst, const char *s, size_t n)
     *dst = xstrndup(s, n);
 }
 
+/* ------------------------------------------------------------ loudness --- */
+
+float loudness_db(const loudness *l, gain_mode mode)
+{
+    if (mode == GAIN_OFF || (!l->has_track && !l->has_album)) return 0;
+    bool album = mode == GAIN_ALBUM ? l->has_album : !l->has_track;
+    float gain = album ? l->album_gain : l->track_gain, peak = album ? l->album_peak : l->track_peak;
+    return MIN(gain, peak > 0 ? -20.0f * log10f(peak) : 0.0f);
+}
+
+/* Handles the textual ReplayGain tags shared by all formats and the R128 tags
+ * of Opus. Returns false if the key is neither. */
+static bool loudness_tag(loudness *l, const char *key, size_t klen, const char *val, size_t vlen)
+{
+#define KEY(k) (klen == sizeof(k) - 1 && !strncasecmp(key, k, klen))
+    bool r128 = KEY("R128_TRACK_GAIN") || KEY("R128_ALBUM_GAIN");
+    bool album = KEY("REPLAYGAIN_ALBUM_GAIN") || KEY("REPLAYGAIN_ALBUM_PEAK") || KEY("R128_ALBUM_GAIN");
+    bool peak = KEY("REPLAYGAIN_TRACK_PEAK") || KEY("REPLAYGAIN_ALBUM_PEAK");
+    if (!r128 && !album && !peak && !KEY("REPLAYGAIN_TRACK_GAIN")) return false;
+#undef KEY
+    char num[32] = {0}, *end;
+    memcpy(num, val, MIN(vlen, sizeof num - 1));
+    float v = strtof(num, &end);
+    if (end == num || !isfinite(v)) return true;
+    if (peak) {
+        if (v > 0 && v < 100) *(album ? &l->album_peak : &l->track_peak) = v;
+        return true;
+    }
+    /* Q7.8 fixed point relative to -23 LUFS; ReplayGain aims at -18 LUFS. */
+    if (r128) v = v / 256.0f + 5.0f;
+    if (fabsf(v) > 60) return true;
+    *(album ? &l->album_gain : &l->track_gain) = v;
+    *(album ? &l->has_album : &l->has_track) = true;
+    return true;
+}
+
 /* ----------------------------------------------------- Vorbis comments --- */
 
 static void vorbis_comment(tags *t, const char *s, size_t n)
@@ -55,6 +92,8 @@ static void vorbis_comment(tags *t, const char *s, size_t n)
         char num[12] = {0};
         memcpy(num, eq + 1, MIN(vlen, sizeof num - 1));
         t->track = atoi(num);
+    } else {
+        loudness_tag(&t->loud, s, klen, eq + 1, vlen);
     }
 #undef KEY
 }
@@ -125,21 +164,43 @@ static char *utf16_to_utf8(const uint8_t *s, size_t n, bool big)
     return out;
 }
 
+static char *id3_text(int encoding, const uint8_t *p, size_t n)
+{
+    switch (encoding) {
+    case 1: return utf16_to_utf8(p, n, false);
+    case 2: return utf16_to_utf8(p, n, true);
+    case 3: return xstrndup((const char *)p, n);
+    default: return latin1_to_utf8(p, n);
+    }
+}
+
+/* TXXX: a description, a terminator and a value. */
+static void id3_user_text(tags *t, const uint8_t *p, size_t n)
+{
+    int enc = p[0];
+    bool wide = enc == 1 || enc == 2;
+    size_t step = wide ? 2 : 1, i = 1;
+    while (i + step <= n && (p[i] || (wide && p[i + 1]))) i += step;
+    if (i + step > n) return;
+    char *key = id3_text(enc, p + 1, i - 1), *val = id3_text(enc, p + i + step, n - i - step);
+    loudness_tag(&t->loud, key, strlen(key), val, strlen(val));
+    free(key);
+    free(val);
+}
+
 static void id3_frame(tags *t, const char *id, const uint8_t *p, size_t n)
 {
     if (n < 2) return;
+    if (!strcmp(id, "TXX") || !strcmp(id, "TXXX")) {
+        id3_user_text(t, p, MIN(n, (size_t)MAX_TEXT));
+        return;
+    }
 #define ID(v2, v3) (!strcmp(id, v2) || !strcmp(id, v3))
     int which = ID("TT2", "TIT2") ? 1 : ID("TP1", "TPE1") ? 2 : ID("TAL", "TALB") ? 3 : ID("TRK", "TRCK") ? 4 : 0;
 #undef ID
     if (!which) return;
     n = MIN(n, (size_t)MAX_TEXT * 4);
-    char *s;
-    switch (p[0]) {
-    case 1: s = utf16_to_utf8(p + 1, n - 1, false); break;
-    case 2: s = utf16_to_utf8(p + 1, n - 1, true); break;
-    case 3: s = xstrndup((const char *)p + 1, n - 1); break;
-    default: s = latin1_to_utf8(p + 1, n - 1); break;
-    }
+    char *s = id3_text(p[0], p + 1, n - 1);
     if (which == 1) set_text(&t->title, s, strlen(s));
     if (which == 2) set_text(&t->artist, s, strlen(s));
     if (which == 3) set_text(&t->album, s, strlen(s));
@@ -205,6 +266,38 @@ static void id3v1(tags *t, FILE *f)
     if (!t->track && !b[125]) t->track = b[126];
 }
 
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+}
+
+/* MP3Gain and others store loudness in an APEv2 tag at the end of the file,
+ * possibly followed by an ID3v1 tag. */
+static void ape(tags *t, FILE *f)
+{
+    uint8_t h[32];
+    for (int tail = 0; tail <= 128; tail += 128) {
+        if (fseek(f, -32 - tail, SEEK_END) || fread(h, 1, 32, f) != 32) return;
+        if (memcmp(h, "APETAGEX", 8)) continue;
+        uint32_t size = le32(h + 12); /* items and footer, without the header */
+        if (size < 32 || size > 1u << 20 || fseek(f, -(long)size - tail, SEEK_END)) return;
+        size_t n = size - 32;
+        char *p = xmalloc(n + 1);
+        n = fread(p, 1, n, f);
+        p[n] = 0;
+        for (size_t i = 0; i + 8 < n;) {
+            uint32_t len = le32((uint8_t *)p + i);
+            const char *key = p + i + 8;
+            size_t klen = strlen(key), at = i + 8 + klen + 1;
+            if (at > n || len > n - at) break;
+            loudness_tag(&t->loud, key, klen, p + at, len);
+            i = at + len;
+        }
+        free(p);
+        return;
+    }
+}
+
 typedef struct {
     int kbps, rate, samples, size, side; /* side: offset of a Xing header */
 } mp3_header;
@@ -252,6 +345,7 @@ static void read_mp3(const char *path, tags *t)
         free(p);
     }
     if (!t->title || !t->artist) id3v1(t, f);
+    if (!t->loud.has_track && !t->loud.has_album) ape(t, f);
 
     uint8_t b[8192];
     struct stat st;

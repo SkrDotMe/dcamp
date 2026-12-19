@@ -102,6 +102,7 @@ static bool match_file(int i, const char *f)
 }
 static bool match_list(int i, const char *f) { return str_contains_fold(A.lists.v[i].name, f); }
 static bool match_edit(int i, const char *f) { return match_track(A.edit.v[i], f); }
+static bool match_found(int i, const char *f) { return match_track(A.found.v[i], f); }
 static bool match_queue(int i, const char *f) { return match_track(A.queue.v[i], f); }
 
 void app_sync_views(void)
@@ -109,19 +110,21 @@ void app_sync_views(void)
     view_sync(&A.files_view, A.files.n, A.files.version, match_file);
     view_sync(&A.lists_view, A.lists.n, A.lists.version, match_list);
     view_sync(&A.edit_view, A.edit.n, A.edit.version, match_edit);
+    view_sync(&A.found_view, A.found.n, A.found.version, match_found);
     view_sync(&A.queue_view, A.queue.n, A.queue.version, match_queue);
 }
 
 view *app_view(void)
 {
     if (A.focus == FOCUS_QUEUE) return &A.queue_view;
-    return A.left == LEFT_FILES ? &A.files_view : A.left == LEFT_PLAYLISTS ? &A.lists_view : &A.edit_view;
+    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view};
+    return left[A.left];
 }
 
 tracklist *app_tracks(void)
 {
     if (A.focus == FOCUS_QUEUE) return &A.queue;
-    return A.left == LEFT_EDIT ? &A.edit : NULL;
+    return A.left == LEFT_EDIT ? &A.edit : A.left == LEFT_SEARCH ? &A.found : NULL;
 }
 
 /* ------------------------------------------------------------ playback --- */
@@ -205,6 +208,7 @@ void app_play(track *t, double start, bool rekey)
     A.sent_valid = false;
     worker_scan(t);
     player_play(t->path, t->id, start, false);
+    if (start > 0) A.jumps++;
     sync_next();
     if (follow) view_show(&A.queue_view, tl_index(&A.queue, t));
     A.dirty = true;
@@ -223,6 +227,18 @@ void app_toggle_pause(void)
         return;
     }
     player_set_paused(A.st.state == PLAYER_PLAYING);
+    player_get_status(&A.st);
+    A.dirty = true;
+}
+
+void app_set_playing(bool on)
+{
+    if (on == (A.st.state == PLAYER_PLAYING || A.st.busy)) return;
+    if (on) {
+        app_toggle_pause();
+        return;
+    }
+    player_set_paused(true);
     player_get_status(&A.st);
     A.dirty = true;
 }
@@ -274,6 +290,7 @@ void app_seek_to(double s)
     if (A.st.state == PLAYER_STOPPED) return;
     if (A.st.duration > 0) s = MIN(s, A.st.duration - 0.2);
     player_seek(MAX(s, 0));
+    A.jumps++;
     player_get_status(&A.st);
     A.dirty = true;
 }
@@ -314,10 +331,18 @@ void app_set_shuffle(bool on)
     toast("Shuffle %s", on ? "on" : "off");
 }
 
-void app_cycle_repeat(void)
+void app_set_gain(gain_mode mode)
+{
+    static const char *const names[] = {"off", "every track equally loud", "every album equally loud"};
+    A.gain = mode;
+    player_set_gain_mode(mode);
+    toast("Volume levelling: %s", names[mode]);
+}
+
+void app_set_repeat(repeat_mode mode)
 {
     static const char *const names[] = {"off", "all", "one track"};
-    A.repeat = (A.repeat + 1) % 3;
+    A.repeat = mode;
     sync_next();
     toast("Repeat: %s", names[A.repeat]);
 }
@@ -349,11 +374,9 @@ void app_add_tracks(const tracklist *src, int how)
     int first = at;
     for (int i = 0; i < src->n; i++) {
         track *t = src->v[i];
-        /* One object may appear only once per list, so duplicates are copied.
-         * Tracks referenced by nobody but src cannot be in the queue. */
-        bool shared = atomic_load(&t->refs) > 1 && tl_index(&A.queue, t) >= 0;
-        track *add = shared ? track_new(t->path) : track_ref(t);
-        if (shared) add->duration = t->duration;
+        /* An object carries its mark and shuffle key, so one that is also in
+         * another list, or in the queue already, must be copied. */
+        track *add = atomic_load(&t->refs) > 1 ? track_clone(t) : track_ref(t);
         tl_insert(&A.queue, at++, add);
         track_unref(add);
     }
@@ -646,6 +669,70 @@ void app_dirs_to_playlist(const char *path, strlist dirs)
     worker_walk(dirs, ADD_TO_LIST + (int)list_targets.n - 1);
 }
 
+/* -------------------------------------------------------------- search --- */
+
+#define SEARCH_MAX 5000              /* tracks shown */
+#define RESCAN_NS 60000000000u       /* reuse an index that is younger */
+
+static void refresh_found(bool keep_cursor)
+{
+    int i = view_index(&A.found_view);
+    char *at = keep_cursor && i >= 0 && i < A.found.n ? xstrdup(A.found.v[i]->path) : NULL;
+    unsigned version = A.found.version;
+    tl_free(&A.found);
+    A.found_total = library_search(A.query, &A.found, SEARCH_MAX);
+    A.found.version = version + 1;
+    A.found_stale = false;
+    if (!keep_cursor) A.found_view.cur = A.found_view.top = 0;
+    app_sync_views();
+    for (i = 0; at && i < A.found.n; i++)
+        if (!strcmp(A.found.v[i]->path, at)) view_show(&A.found_view, i);
+    free(at);
+    A.dirty = true;
+}
+
+void app_search(const char *query)
+{
+    snprintf(A.query, sizeof A.query, "%s", query);
+    refresh_found(false);
+}
+
+void app_open_search(void)
+{
+    A.vis_full = false;
+    A.left = LEFT_SEARCH;
+    A.focus = FOCUS_LEFT;
+    A.dirty = true;
+    size_t done, total;
+    uint64_t now = now_ns();
+    if (!A.library) return;
+    if (A.scan_time && (now - A.scan_time < RESCAN_NS || library_progress(&done, &total))) return;
+    A.scan_time = now;
+    library_scan(A.library);
+}
+
+void app_set_library(const char *path)
+{
+    char *full = path_normalize(path, A.dir);
+    if (!path_is_dir(full)) {
+        toast_error("Not a folder: %s", full);
+        free(full);
+        return;
+    }
+    free(A.library);
+    A.library = full;
+    A.scan_time = now_ns();
+    library_scan(full);
+    toast("Press 5 to search everything below %s", full);
+}
+
+static void poll_library(void)
+{
+    if (library_poll()) A.found_stale = true;
+    /* Marks would be lost, so a new index waits until they are gone. */
+    if (A.found_stale && A.left == LEFT_SEARCH && !tl_marked(&A.found)) refresh_found(true);
+}
+
 /* -------------------------------------------------------------- events --- */
 
 static track *find_track(uint32_t id)
@@ -681,6 +768,7 @@ static void poll_worker(void)
         tags_changed = true;
     }
     if (!tags_changed) return;
+    A.tags_version++;
     if (A.queue_view.filter[0]) A.queue_view.stale = true;
     if (A.edit_view.filter[0]) A.edit_view.stale = true;
     sync_next(); /* the next track may have turned out to be unplayable */
@@ -737,6 +825,7 @@ static void poll_player(void)
 void app_poll(void)
 {
     poll_worker();
+    poll_library();
     poll_player();
     if (A.toast_until && now_ns() > A.toast_until) {
         A.toast_until = 0;
@@ -761,6 +850,7 @@ void app_init(void)
     A.vis_strip = true;
     A.volume = 70;
     A.fps = 30;
+    A.gain = GAIN_ALBUM;
     A.dirty = true;
 }
 
@@ -773,7 +863,7 @@ static int clamp_int(const char *s, int lo, int hi)
 void app_load_state(void)
 {
     char *path = state_path("state"), *text = read_file(path, 1 << 20, NULL), *save;
-    char *dir = NULL;
+    char *dir = NULL, *library = NULL;
     int index = -1;
     double pos = 0;
     free(path);
@@ -798,6 +888,10 @@ void app_load_state(void)
             A.show_hidden = clamp_int(v, 0, 1);
         } else if (!strcmp(l, "fps")) {
             A.fps = clamp_int(v, 5, 60);
+        } else if (!strcmp(l, "replaygain")) {
+            A.gain = (gain_mode)clamp_int(v, 0, 2);
+        } else if (!strcmp(l, "library")) {
+            library = v;
         } else if (!strcmp(l, "directory")) {
             dir = v;
         } else if (!strcmp(l, "track")) {
@@ -807,6 +901,7 @@ void app_load_state(void)
         }
     }
     apply_volume();
+    player_set_gain_mode(A.gain);
 
     path = state_path("queue.m3u8");
     playlist_load(&A.queue, path);
@@ -820,12 +915,11 @@ void app_load_state(void)
     }
 
     const char *home = getenv("HOME");
+    char *music = dir_music();
     if (dir && path_is_dir(dir)) app_open_dir(dir, NULL);
-    if (!A.dir) {
-        char *music = home ? path_join(home, "Music") : NULL;
-        app_open_dir(music && path_is_dir(music) ? music : home && path_is_dir(home) ? home : "/", NULL);
-        free(music);
-    }
+    if (!A.dir) app_open_dir(music ? music : home && path_is_dir(home) ? home : "/", NULL);
+    A.library = library && *library == '/' ? xstrdup(library) : music ? xstrdup(music) : NULL;
+    free(music);
     free(text);
     app_reload_lists(NULL);
 }
@@ -838,7 +932,8 @@ void app_save_state(void)
     buf b = {0};
     buf_printf(&b, "theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n", TH.name,
                vis_name(A.vis), A.vis_strip, A.volume, (int)A.repeat, A.shuffle);
-    buf_printf(&b, "hidden_files=%d\nfps=%d\n", A.show_hidden, A.fps);
+    buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
+    if (A.library && !strchr(A.library, '\n')) buf_printf(&b, "library=%s\n", A.library);
     if (A.dir && !strchr(A.dir, '\n')) buf_printf(&b, "directory=%s\n", A.dir);
     int at = tl_index(&A.queue, A.current);
     if (at >= 0)
@@ -858,6 +953,7 @@ void app_free(void)
     track_unref(A.current);
     tl_free(&A.queue);
     tl_free(&A.edit);
+    tl_free(&A.found);
     tl_free(&A.pending);
     strlist_free(&A.pending_dirs);
     strlist_free(&A.menu.items);
@@ -870,6 +966,8 @@ void app_free(void)
     free(A.lists_view.map);
     free(A.edit_view.map);
     free(A.queue_view.map);
+    free(A.found_view.map);
+    free(A.library);
     free(A.dir);
     free(A.list_dir);
     free(A.edit_path);

@@ -3,10 +3,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "common.h"
+#include "dbus.h"
 #include "fft.h"
+#include "library.h"
 #include "player.h"
 #include "playlist.h"
 #include "tags.h"
@@ -44,6 +47,34 @@ static void test_text(void)
     CHECK(str_contains_fold("aab", "ab"));
     CHECK(!str_contains_fold("abc", "abd"));
     CHECK(!str_contains_fold("ab", "abc"));
+}
+
+static void check_time(const char *s, double want)
+{
+    double got = -1;
+    bool ok = parse_time(s, &got);
+    if (ok ? got != want : want >= 0) printf("  %s -> %g\n", s, got);
+    CHECK(ok ? got == want : want < 0);
+}
+
+static void test_parsing(void)
+{
+    check_time("90", 90);
+    check_time("1:30", 90);
+    check_time("1:02:03.5", 3723.5);
+    check_time("", -1);
+    check_time("1:60", -1);
+    check_time("1:", -1);
+    check_time("-5", -1);
+    check_time("1:2:3:4", -1);
+    check_time("nan", -1);
+    buf b = {0};
+    str_fold(&b, "\xc3\x84\xc3\x84NI 7");
+    CHECK(!strcmp(b.p, "\xc3\xa4\xc3\xa4ni 7"));
+    free(b.p);
+    char s[] = "a%20b%C3%a4%zz%4";
+    percent_decode(s);
+    CHECK(!strcmp(s, "a b\xc3\xa4%zz%4"));
 }
 
 static void check_path(const char *in, const char *base, const char *want)
@@ -180,6 +211,193 @@ static char *make_wav(const char *name, unsigned rate, unsigned frames)
     return path;
 }
 
+static void id3_text(buf *b, const char *id, const char *body, size_t n)
+{
+    buf_str(b, id);
+    buf_add(b, (uint8_t[]){0, 0, (uint8_t)(n >> 8), (uint8_t)n, 0, 0}, 6);
+    buf_add(b, body, n);
+}
+
+static void write_mp3(const char *path, const buf *frames, const buf *tail)
+{
+    buf b = {0};
+    buf_add(&b, "ID3\3\0\0", 6);
+    buf_add(&b, (uint8_t[]){0, 0, (uint8_t)(frames->n >> 7), (uint8_t)(frames->n & 127)}, 4);
+    buf_add(&b, frames->p ? frames->p : "", frames->n);
+    buf_add(&b, tail->p ? tail->p : "", tail->n);
+    CHECK(write_file(path, b.p, b.n));
+    free(b.p);
+}
+
+static bool near(float a, float b) { return fabsf(a - b) < 0.01f; }
+
+static void test_loudness(void)
+{
+    loudness l = {0};
+    CHECK(loudness_db(&l, GAIN_ALBUM) == 0);
+    l = (loudness){.has_track = true, .track_gain = -7, .track_peak = 1.1f};
+    CHECK(near(loudness_db(&l, GAIN_TRACK), -7) && near(loudness_db(&l, GAIN_ALBUM), -7));
+    CHECK(loudness_db(&l, GAIN_OFF) == 0);
+    l.has_album = true, l.album_gain = 8, l.album_peak = 0.5f;
+    CHECK(near(loudness_db(&l, GAIN_ALBUM), 6.02f)); /* limited by the peak */
+    l.album_peak = 0;
+    CHECK(near(loudness_db(&l, GAIN_ALBUM), 0)); /* unknown peak: never louder */
+
+    char *path = path_join(dir, "gain.mp3");
+    buf frames = {0}, tail = {0};
+    tags t;
+    static const char latin[] = "\0replaygain_track_gain\0-6.50 dB";
+    static const char utf16[] = "\1\xff\xfe" "R\0E\0P\0L\0A\0Y\0G\0A\0I\0N\0_\0T\0R\0A\0C\0K\0_\0P\0E\0A\0K\0\0\0"
+                                "\xff\xfe" "0\0.\0" "9\0";
+    id3_text(&frames, "TIT2", "\0Title", 6);
+    id3_text(&frames, "TXXX", latin, sizeof latin - 1);
+    id3_text(&frames, "TXXX", utf16, sizeof utf16 - 1);
+    id3_text(&frames, "TXXX", "\0broken", 7);
+    write_mp3(path, &frames, &tail);
+    tags_read(path, &t);
+    CHECK(t.title && !strcmp(t.title, "Title"));
+    CHECK(t.loud.has_track && near(t.loud.track_gain, -6.5f) && near(t.loud.track_peak, 0.9f) && !t.loud.has_album);
+    tags_free(&t);
+
+    /* An APEv2 tag, as MP3Gain writes it, in front of an ID3v1 tag. */
+    static const char key[] = "REPLAYGAIN_ALBUM_GAIN", val[] = "+1.25 dB";
+    frames.n = 0;
+    put32(&tail, sizeof val - 1), put32(&tail, 0);
+    buf_add(&tail, key, sizeof key);
+    buf_add(&tail, val, sizeof val - 1);
+    unsigned size = (unsigned)tail.n + 32;
+    buf_str(&tail, "APETAGEX");
+    put32(&tail, 2000), put32(&tail, size), put32(&tail, 1), put32(&tail, 0), put32(&tail, 0), put32(&tail, 0);
+    write_mp3(path, &frames, &tail);
+    tags_read(path, &t);
+    CHECK(t.loud.has_album && near(t.loud.album_gain, 1.25f));
+    tags_free(&t);
+    char id3v1[128] = "TAG";
+    buf_add(&tail, id3v1, 128);
+    write_mp3(path, &frames, &tail);
+    tags_read(path, &t);
+    CHECK(t.loud.has_album && near(t.loud.album_gain, 1.25f));
+    tags_free(&t);
+    free(frames.p), free(tail.p);
+    unlink(path);
+    free(path);
+}
+
+static void test_dbus(void)
+{
+    buf body = {0}, out = {0};
+    dbus_put_string(&body, "caf\xe9"); /* invalid UTF-8 */
+    dbus_array a = dbus_array_begin(&body, 8);
+    dbus_align(&body, 8);
+    dbus_put_string(&body, "key");
+    dbus_put_signature(&body, "x");
+    dbus_put_i64(&body, -5000000000);
+    dbus_array_end(&body, a);
+    dbus_put_double(&body, 0.25);
+    dbus_header h = {.type = DBUS_CALL, .serial = 7, .reply_to = 3, .destination = "a.b", .path = "/x", .interface = "i.f",
+                     .member = "Go", .signature = "sa{sv}d"}, got;
+    dbus_reader r;
+    dbus_put_message(&out, &h, &body);
+    const uint8_t *p = (const uint8_t *)out.p;
+    CHECK(dbus_message_size(p, 15) == 0);
+    CHECK(dbus_message_size(p, out.n) == out.n);
+    CHECK(dbus_parse(p, out.n, &got, &r));
+    CHECK(got.serial == 7 && got.reply_to == 3 && !strcmp(got.member, "Go") && !strcmp(got.path, "/x") && !got.sender);
+    CHECK(!strcmp(dbus_get_string(&r), "caf\xef\xbf\xbd"));
+    CHECK(dbus_get_u32(&r) > 0);
+    r.i = (r.i + 7) & ~(size_t)7;
+    CHECK(!strcmp(dbus_get_string(&r), "key") && !strcmp(dbus_get_signature(&r), "x"));
+    CHECK(dbus_get_i64(&r) == -5000000000 && dbus_get_double(&r) == 0.25);
+    CHECK(!r.bad && r.i == r.n);
+    CHECK(dbus_get_u32(&r) == 0 && r.bad); /* past the end */
+
+    /* Damaged messages must not be read beyond their end. */
+    for (int i = 0; i < 200000; i++) {
+        uint8_t *copy = xmalloc(out.n);
+        memcpy(copy, out.p, out.n);
+        for (int k = 0; k < 3; k++) copy[rng_next() % out.n] = (uint8_t)rng_next();
+        size_t size = dbus_message_size(copy, out.n);
+        if (size && size <= out.n && dbus_parse(copy, size, &got, &r)) {
+            while (!r.bad && r.i < r.n) {
+                dbus_get_string(&r);
+                dbus_get_signature(&r);
+                dbus_get_double(&r);
+            }
+        }
+        free(copy);
+    }
+    free(body.p), free(out.p);
+    checks++;
+}
+
+static int search(const char *query, char *first, size_t n)
+{
+    tracklist l = {0};
+    int hits = library_search(query, &l, 100);
+    snprintf(first, n, "%s", l.n ? path_base(l.v[0]->path) : "");
+    CHECK(l.n == hits);
+    tl_free(&l);
+    return hits;
+}
+
+static bool scan_done(void)
+{
+    size_t done, total;
+    for (int ms = 0; ms < 5000; ms += 5, usleep(5000))
+        if (library_poll() && !library_progress(&done, &total)) return done == total;
+    return false;
+}
+
+static void test_library(void)
+{
+    char *music = path_join(dir, "music"), *sub = path_join(music, "\xc3\x84lbum 1"), *cache = path_join(dir, "cache"), name[256];
+    setenv("XDG_CACHE_HOME", cache, 1);
+    CHECK(mkdir_p(sub));
+    char *a = make_wav("music/Northern Song.wav", 8000, 8000), *b = make_wav("music/\xc3\x84lbum 1/Second.wav", 8000, 16000);
+    char *bad = path_join(music, "broken.mp3");
+    write_file(bad, "nonsense", 8);
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    CHECK(search("", name, sizeof name) == 2); /* without the broken file */
+    CHECK(search("north SONG", name, sizeof name) == 1 && !strcmp(name, "Northern Song.wav"));
+    CHECK(search("\xc3\xa4lbum sec", name, sizeof name) == 1 && !strcmp(name, "Second.wav"));
+    CHECK(search("northern second", name, sizeof name) == 0);
+    tracklist l = {0};
+    CHECK(library_search("", &l, 1) == 2 && l.n == 1);
+    tl_free(&l);
+    library_shutdown();
+
+    /* The second time the index comes from the cache; changes are noticed. */
+    char *c = make_wav("music/Third.wav", 8000, 24000);
+    unlink(a);
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    CHECK(search("", name, sizeof name) == 2);
+    CHECK(search("third", name, sizeof name) == 1 && search("northern", name, sizeof name) == 0);
+    /* A new request replaces a running one. */
+    for (int i = 0; i < 50; i++) library_scan(i % 2 ? music : sub);
+    CHECK(scan_done());
+    CHECK(search("", name, sizeof name) == 2);
+    library_scan(sub);
+    while (!scan_done()) {}
+    CHECK(search("", name, sizeof name) == 1);
+    library_scan("/nonexistent");
+    library_shutdown(); /* while busy */
+
+    char *file = path_join(cache, APP_NAME "/library"), *cdir = path_join(cache, APP_NAME);
+    CHECK(access(file, R_OK) == 0);
+    write_file(file, "dcamp-library-1\0/x\0" "1", 20); /* cut off */
+    library_init();
+    library_scan(music);
+    CHECK(scan_done() && search("", name, sizeof name) == 2);
+    library_shutdown();
+    unlink(b), unlink(c), unlink(bad), unlink(file);
+    rmdir(cdir), rmdir(cache), rmdir(sub), rmdir(music);
+    free(music), free(sub), free(cache), free(a), free(b), free(c), free(bad), free(file), free(cdir);
+}
+
 static bool wait_for(uint32_t id, player_state state, double pos, int ms)
 {
     for (; ms > 0; ms -= 10, usleep(10000)) {
@@ -249,6 +467,7 @@ static void test_player(void)
         if (i % 7 == 0) player_play(i % 2 ? a : c, 8, 0, false);
         if (i % 5 == 0) player_set_next(i % 2 ? b : NULL, 9);
         if (i % 11 == 0) player_set_paused(i % 2);
+        if (i % 13 == 0) player_set_gain_mode((gain_mode)(i % 3));
         static float tap[FFT_SIZE * 2];
         player_tap(tap, FFT_SIZE);
         usleep(2000);
@@ -262,10 +481,14 @@ int main(void)
 {
     if (!mkdtemp(dir)) return 1;
     test_text();
+    test_parsing();
     test_paths();
     test_lists();
     test_playlist_files();
     test_fft();
+    test_loudness();
+    test_dbus();
+    test_library();
     test_player();
     rmdir(dir);
     printf("%d checks, %d failed\n", checks, failures);

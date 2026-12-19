@@ -1,9 +1,12 @@
-.TH DCAMP 1 "2026-12-19" "dcamp 1.0.0" "User Commands"
+.TH DCAMP 1 "2026-12-19" "dcamp 1.1.0" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
 .B dcamp
 [\fIoptions\fR] [\fIfile\fR | \fIfolder\fR | \fIplaylist\fR ...]
+.br
+.B dcamp
+\fIcommand\fR ...
 .SH DESCRIPTION
 .B dcamp
 plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF files. It offers a file browser,
@@ -24,6 +27,14 @@ Frames per second of the visualizer, 5 to 60. The default is 30.
 .BR \-c ", " \-\-color " \fIMODE\fR"
 Colours to use: \fBauto\fR, \fBtrue\fR, \fB256\fR, \fB16\fR or \fBnone\fR.
 .TP
+.BR \-g ", " \-\-replaygain " \fIMODE\fR"
+Even out the loudness with the ReplayGain values in the files: by \fBalbum\fR
+(the default), by \fBtrack\fR or \fBoff\fR. The choice is remembered.
+.TP
+.BR \-\-library " \fIDIR\fR"
+The music folder that the search covers. The choice is remembered. The default is
+the music folder of the desktop.
+.TP
 .BR \-n ", " \-\-null\-output
 Play silently, without a sound device.
 .TP
@@ -38,6 +49,33 @@ Show a summary of the options.
 .TP
 .BR \-V ", " \-\-version
 Show the version.
+.SH COMMANDS
+These control the player that is already running, in the given order.
+.TP
+.BR \-\-play ", " \-\-pause ", " \-\-toggle ", " \-\-stop
+Start, pause, switch between the two, or stop.
+.TP
+.BR \-\-next ", " \-\-prev
+Change the track.
+.TP
+.BR \-\-seek " [\fB+\fR|\fB\-\fR]\fITIME\fR"
+Go to a time, or jump forwards or backwards. The time is given in seconds, as
+M:SS or as H:MM:SS.
+.TP
+.BR \-\-volume " [\fB+\fR|\fB\-\fR]\fIN\fR"
+Set the volume in percent, or change it.
+.TP
+.BR \-\-add " \fIFILE\fR ..."
+Add files, folders or playlists to the queue.
+.TP
+.B \-\-status
+Print what is playing, one \fIkey\fR=\fIvalue\fR per line.
+.TP
+.B \-\-quit
+End the player.
+.PP
+The player also implements the MPRIS interface on D-Bus, so media keys and
+desktop controls work.
 .SH KEYS
 Press
 .B ?
@@ -50,14 +88,21 @@ Playlists in M3U format.
 .I ~/.local/state/dcamp/
 Settings, queue and position, written on exit.
 .TP
+.I ~/.cache/dcamp/library
+Index of the music library. It can be deleted at any time.
+.TP
 .I ~/.config/dcamp/themes/*.theme
 User themes.
 .SH ENVIRONMENT
-.BR XDG_DATA_HOME ", " XDG_STATE_HOME " and " XDG_CONFIG_HOME
+.BR XDG_DATA_HOME ", " XDG_STATE_HOME ", " XDG_CACHE_HOME " and " XDG_CONFIG_HOME
 change the locations above.
+.B XDG_RUNTIME_DIR
+holds the control socket.
+.br
 .BR COLORTERM " and " TERM
 determine the number of colours;
 .B NO_COLOR
 turns colours off.
 .SH EXIT STATUS
-0 on success, 1 on failure and 2 for invalid options.
+0 on success, 1 on failure, also when a command finds no running player, and 2 for
+invalid options.

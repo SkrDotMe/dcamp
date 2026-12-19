@@ -104,13 +104,15 @@ static void draw_entries(rect r, entries *e, view *v, const char *title, bool fo
     filter_badge(r, v);
 }
 
-static void draw_tracks(rect r, tracklist *l, view *v, const char *title, bool focused)
+/* note replaces the number of tracks and may be NULL. */
+static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const char *note, bool focused)
 {
     rect in = inner(r);
     char info[96], t[32];
     int marked = tl_marked(l);
     format_time(t, sizeof t, tl_duration(l));
     if (marked) snprintf(info, sizeof info, "%d marked", marked);
+    else if (note) snprintf(info, sizeof info, "%s", note);
     else snprintf(info, sizeof info, "%d track%s \xc2\xb7 %s", l->n, l->n == 1 ? "" : "s", t);
     panel(r, title, info, focused);
     view_scroll(v, in.h);
@@ -154,22 +156,48 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, bool f
     filter_badge(r, v);
 }
 
+/* Replaces the home directory by "~". */
+static void short_path(char *out, size_t size, const char *path)
+{
+    const char *home = getenv("HOME");
+    size_t n = home ? strlen(home) : 0;
+    if (n > 1 && !strncmp(path, home, n) && (path[n] == '/' || !path[n])) snprintf(out, size, "~%s", path + n);
+    else snprintf(out, size, "%s", path);
+}
+
+static void draw_search(rect r, bool focused)
+{
+    char title[300], note[64] = "", folder[300] = "";
+    size_t done = 0, total = 0;
+    bool scanning = library_progress(&done, &total) || (A.library && !total && worker_busy());
+    snprintf(title, sizeof title, *A.query ? "Search: %s" : "Library", A.query);
+    if (scanning && done < total) snprintf(note, sizeof note, "reading tags %zu/%zu", done, total);
+    else if (A.found_total > A.found.n)
+        snprintf(note, sizeof note, "first %d of %d tracks", A.found.n, A.found_total);
+    draw_tracks(r, &A.found, &A.found_view, title, *note ? note : NULL, focused);
+    if (A.found.n) return;
+    if (A.library) short_path(folder, sizeof folder, A.library);
+    const char *const none[] = {"No music folder chosen yet", "", "Open it in the files (1) and press L"};
+    const char *const searched[] = {scanning ? "Scanning ..." : "Nothing found in", folder, "",
+                                    "/  change the search", "L  in the files chooses another folder"};
+    if (A.library) empty_text(inner(r), searched, 5);
+    else empty_text(inner(r), none, 3);
+}
+
 static void draw_left(rect r)
 {
     bool focused = A.focus == FOCUS_LEFT;
     A.hit.left = inner(r);
     if (A.left == LEFT_FILES) {
         char title[512];
-        const char *home = getenv("HOME");
-        size_t n = home ? strlen(home) : 0;
-        if (n > 1 && !strncmp(A.dir, home, n) && (A.dir[n] == '/' || !A.dir[n]))
-            snprintf(title, sizeof title, "~%s", A.dir + n);
-        else snprintf(title, sizeof title, "%s", A.dir);
+        short_path(title, sizeof title, A.dir);
         draw_entries(r, &A.files, &A.files_view, title, focused);
         if (A.files.n <= 1) {
             static const char *const lines[] = {"No music here", "Backspace goes up, o opens a path"};
             empty_text(inner(r), lines, 2);
         }
+    } else if (A.left == LEFT_SEARCH) {
+        draw_search(r, focused);
     } else if (A.left == LEFT_PLAYLISTS) {
         draw_entries(r, &A.lists, &A.lists_view, "Playlists", focused);
         if (!A.lists.n) {
@@ -179,7 +207,7 @@ static void draw_left(rect r)
     } else {
         char title[512];
         snprintf(title, sizeof title, "\xe2\x89\xa1 %s", path_base(A.edit_path));
-        draw_tracks(r, &A.edit, &A.edit_view, title, focused);
+        draw_tracks(r, &A.edit, &A.edit_view, title, NULL, focused);
         if (!A.edit.n) {
             static const char *const lines[] = {"This playlist is empty", "Press P on files or tracks to add them"};
             empty_text(inner(r), lines, 2);
@@ -190,7 +218,7 @@ static void draw_left(rect r)
 static void draw_queue(rect r)
 {
     A.hit.queue = inner(r);
-    draw_tracks(r, &A.queue, &A.queue_view, "Queue", A.focus == FOCUS_QUEUE);
+    draw_tracks(r, &A.queue, &A.queue_view, "Queue", NULL, A.focus == FOCUS_QUEUE);
     if (!A.queue.n) {
         static const char *const lines[] = {
             "The queue is empty", "", "Enter  play the selected file", "a  add a file or a whole folder", "?  all keys",
@@ -206,11 +234,11 @@ static void draw_header(int w)
     style bar = normal();
     int x = 1;
     x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
-    static const char *const tabs[] = {"Files", "Playlists", "Queue", "Visualizer"};
-    for (int i = 0; i < 4; i++) {
-        bool on = A.vis_full ? i == 3
-                  : i == 2   ? A.focus == FOCUS_QUEUE
-                             : A.focus == FOCUS_LEFT && (i == 0 ? A.left == LEFT_FILES : i == 1 && A.left != LEFT_FILES);
+    static const char *const tabs[] = {"Files", "Playlists", "Queue", "Visualizer", "Search"};
+    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4};
+    int active = A.vis_full ? 3 : A.focus == FOCUS_QUEUE ? 2 : tab_of[A.left];
+    for (int i = 0; i < 5; i++) {
+        bool on = i == active;
         char t[32];
         snprintf(t, sizeof t, " %d %s ", i + 1, tabs[i]);
         int n = str_width(t);
@@ -219,7 +247,9 @@ static void draw_header(int w)
         x += n;
     }
     char info[96];
-    snprintf(info, sizeof info, "%s%s", worker_busy() ? "scanning \xc2\xb7 " : "", TH.name);
+    size_t done, total;
+    bool busy = worker_busy() || library_progress(&done, &total);
+    snprintf(info, sizeof info, "%s%s", busy ? "scanning \xc2\xb7 " : "", TH.name);
     int n = str_width(info);
     if (x + n + 3 < w) scr_text(w - n - 1, 0, n, info, dim());
     (void)bar;
@@ -228,11 +258,12 @@ static void draw_header(int w)
 static void format_audio(char *out, size_t n)
 {
     const audio_info *i = &A.st.info;
-    char khz[16], rate[24] = "";
+    char khz[16], rate[24] = "", gain[24] = "";
     if (i->rate % 1000) snprintf(khz, sizeof khz, "%.1f", i->rate / 1000.0);
     else snprintf(khz, sizeof khz, "%u", i->rate / 1000);
     if (i->kbps) snprintf(rate, sizeof rate, " \xc2\xb7 %u kb/s", i->kbps);
-    snprintf(out, n, "%s \xc2\xb7 %s kHz%s", format_name(i->format), khz, rate);
+    if (A.st.leveled) snprintf(gain, sizeof gain, " \xc2\xb7 %+.1f dB", A.st.gain_db);
+    snprintf(out, n, "%s \xc2\xb7 %s kHz%s%s", format_name(i->format), khz, rate, gain);
 }
 
 static void draw_now_playing(int y, int w)
@@ -348,7 +379,9 @@ static void draw_last_row(int y, int w)
     } else if (A.focus == FOCUS_QUEUE) {
         draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
     } else if (A.left == LEFT_FILES) {
-        draw_hints(y, w, "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|o path|v style|t theme|? help|q quit");
+        draw_hints(y, w, "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|5 search|o path|v style|t theme|? help|q quit");
+    } else if (A.left == LEFT_SEARCH) {
+        draw_hints(y, w, "/ search|Enter play|a add|i next up|P to playlist|x mark|\xe2\x86\x90 files|? help|q quit");
     } else if (A.left == LEFT_PLAYLISTS) {
         draw_hints(y, w, "Enter play|\xe2\x86\x92 edit|a add to queue|N new|R rename|d delete|/ find|? help|q quit");
     } else {

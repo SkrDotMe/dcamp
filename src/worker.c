@@ -65,10 +65,10 @@ static int by_name(const void *a, const void *b)
 }
 
 /* Files of a directory come before those of its subdirectories. */
-static void walk(const char *path, const parent *up, strlist *out)
+static void walk(const char *path, const parent *up, strlist *out, const _Atomic bool *stop)
 {
     struct stat st;
-    if (W.quit || stat(path, &st) || !S_ISDIR(st.st_mode)) return;
+    if (*stop || stat(path, &st) || !S_ISDIR(st.st_mode)) return;
     parent me = {up, st.st_dev, st.st_ino, up ? up->depth + 1 : 0};
     if (me.depth > MAX_DEPTH) return;
     for (const parent *p = up; p; p = p->up)
@@ -90,9 +90,11 @@ static void walk(const char *path, const parent *up, strlist *out)
     if (dirs.n) qsort(dirs.v, dirs.n, sizeof *dirs.v, by_name);
     for (size_t i = 0; i < files.n; i++) strlist_push(out, files.v[i]);
     free(files.v);
-    for (size_t i = 0; i < dirs.n; i++) walk(dirs.v[i], &me, out);
+    for (size_t i = 0; i < dirs.n; i++) walk(dirs.v[i], &me, out, stop);
     strlist_free(&dirs);
 }
+
+void walk_audio(const char *path, strlist *out, const _Atomic bool *stop) { walk(path, NULL, out, stop); }
 
 /* ---------------------------------------------------------------- thread --- */
 
@@ -109,7 +111,7 @@ static result *run(job *j)
     r->tag = j->tag;
     for (size_t i = 0; i < j->paths.n; i++) {
         const char *p = j->paths.v[i];
-        if (path_is_dir(p)) walk(p, NULL, &r->files);
+        if (path_is_dir(p)) walk(p, NULL, &r->files, &W.quit);
         else strlist_push(&r->files, xstrdup(p));
     }
     strlist_free(&j->paths);

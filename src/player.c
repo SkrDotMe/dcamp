@@ -1,6 +1,7 @@
 #include "player.h"
 
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -32,6 +33,9 @@ typedef struct {
     uint32_t serial; /* survives seeking, differs when a track repeats */
     char *path;
     audio_info info;
+    loudness loud;
+    bool leveled;
+    float gain_db;
 } segment;
 
 typedef struct {
@@ -51,6 +55,7 @@ static struct {
     _Atomic uint64_t skip;
     _Atomic float volume;
     _Atomic bool paused;
+    _Atomic int gain_mode;
 
     _Alignas(64) _Atomic uint64_t rd;
     _Atomic uint64_t block_start; /* position and time of the last callback */
@@ -77,7 +82,7 @@ static struct {
     error_entry errors[MAX_ERRORS];
     int nerrors;
     struct {
-        bool quit, play, stop, seek, start_paused;
+        bool quit, play, stop, seek, regain, start_paused;
         char *path;
         uint32_t id;
         double pos;
@@ -94,9 +99,11 @@ static struct {
     ma_device dev;
     bool dev_open, dev_running;
     decoder *dec;   /* feeding the last segment */
+    float dec_gain; /* linear, applied while decoding */
     decoder *ready; /* opened next track that waits for a rate change */
     char *ready_path;
     uint32_t ready_id;
+    loudness ready_loud;
     uint64_t paused_since;
 } P;
 
@@ -279,9 +286,22 @@ static void flush_locked(void)
     clear_segments_locked();
 }
 
-static void push_segment_locked(const char *path, uint32_t id, uint64_t base, const audio_info *info,
-                                uint32_t serial)
+static loudness read_loudness(const char *path)
 {
+    tags t;
+    tags_read(path, &t);
+    loudness l = t.loud;
+    tags_free(&t);
+    return l;
+}
+
+/* Announces what the current decoder is about to write into the ring. */
+static void push_segment_locked(const char *path, uint32_t id, uint64_t base, const audio_info *info,
+                                const loudness *loud, uint32_t serial)
+{
+    gain_mode mode = (gain_mode)atomic_load(&P.gain_mode);
+    float db = loudness_db(loud, mode);
+    P.dec_gain = db != 0 ? powf(10.0f, db / 20.0f) : 1.0f;
     P.seg[P.nseg++] = (segment){
         .start = atomic_load_explicit(&P.wr, memory_order_relaxed),
         .base = base,
@@ -289,6 +309,9 @@ static void push_segment_locked(const char *path, uint32_t id, uint64_t base, co
         .serial = serial,
         .path = xstrdup(path),
         .info = *info,
+        .loud = *loud,
+        .leveled = mode != GAIN_OFF && (loud->has_track || loud->has_album),
+        .gain_db = db,
     };
 }
 
@@ -346,11 +369,12 @@ static bool begin(const char *path, uint32_t id, double pos, bool paused)
         halt();
         return false;
     }
+    loudness loud = read_loudness(path);
     P.dec = d;
     pthread_mutex_lock(&P.mx);
     flush_locked();
     atomic_store(&P.paused, paused); /* after the flush, or old audio leaks out */
-    push_segment_locked(path, id, frame, info, ++P.serial);
+    push_segment_locked(path, id, frame, info, &loud, ++P.serial);
     P.state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
     P.starting = false;
     P.seek_target = -1;
@@ -410,7 +434,7 @@ static void do_seek(double pos)
     if (last && P.dec && decoder_seek(P.dec, frame)) {
         pthread_mutex_lock(&P.mx);
         flush_locked();
-        push_segment_locked(s.path, s.id, frame, &s.info, s.serial);
+        push_segment_locked(s.path, s.id, frame, &s.info, &s.loud, s.serial);
         P.seek_target = -1;
         pthread_mutex_unlock(&P.mx);
         notify();
@@ -420,13 +444,27 @@ static void do_seek(double pos)
     free(s.path);
 }
 
+/* Decodes again from the current position, with the new gain. */
+static void do_regain(void)
+{
+    double pos = -1;
+    pthread_mutex_lock(&P.mx);
+    if (P.state != PLAYER_STOPPED && P.nseg) {
+        uint64_t at = playhead_locked();
+        const segment *s = &P.seg[segment_at_locked(at)];
+        pos = (double)(s->base + (at > s->start ? at - s->start : 0)) / s->info.rate;
+    }
+    pthread_mutex_unlock(&P.mx);
+    if (pos >= 0) do_seek(pos);
+}
+
 /* Makes the opened next track the one being decoded. */
 static void attach_ready(void)
 {
     P.dec = P.ready;
     P.ready = NULL;
     pthread_mutex_lock(&P.mx);
-    push_segment_locked(P.ready_path, P.ready_id, 0, decoder_info(P.dec), ++P.serial);
+    push_segment_locked(P.ready_path, P.ready_id, 0, decoder_info(P.dec), &P.ready_loud, ++P.serial);
     pthread_mutex_unlock(&P.mx);
     free(P.ready_path);
     P.ready_path = NULL;
@@ -510,7 +548,9 @@ static int64_t work(void)
             if (P.ready_path) {
                 const char *err;
                 P.ready = decoder_open(P.ready_path, &err);
-                if (!P.ready) {
+                if (P.ready) {
+                    P.ready_loud = read_loudness(P.ready_path);
+                } else {
                     push_error(P.ready_id, "%s", err);
                     free(P.ready_path);
                     P.ready_path = NULL;
@@ -541,6 +581,10 @@ static int64_t work(void)
         size_t n = (size_t)MIN((uint64_t)CHUNK_FRAMES, RING_FRAMES - at);
         size_t got = decoder_read(P.dec, P.ring + at * 2, n);
         if (got) {
+            if (P.dec_gain != 1.0f) {
+                float *restrict out = P.ring + at * 2, g = P.dec_gain;
+                for (size_t i = 0; i < got * 2; i++) out[i] *= g;
+            }
             atomic_store_explicit(&P.wr, wr + got, memory_order_release);
         } else {
             decoder_close(P.dec);
@@ -577,7 +621,7 @@ static void *decoder_main(void *arg)
     int64_t wait_ms = -1;
     pthread_mutex_lock(&P.mx);
     for (;;) {
-        bool pending = P.cmd.quit || P.cmd.play || P.cmd.stop || P.cmd.seek;
+        bool pending = P.cmd.quit || P.cmd.play || P.cmd.stop || P.cmd.seek || P.cmd.regain;
         if (!pending && wait_ms) {
             if (wait_ms < 0) {
                 pthread_cond_wait(&P.cv, &P.mx);
@@ -592,7 +636,7 @@ static void *decoder_main(void *arg)
         }
         if (P.cmd.quit) break;
         __typeof__(P.cmd) c = P.cmd;
-        P.cmd.play = P.cmd.stop = P.cmd.seek = false;
+        P.cmd.play = P.cmd.stop = P.cmd.seek = P.cmd.regain = false;
         P.cmd.path = NULL;
         P.starting = c.play;
         pthread_mutex_unlock(&P.mx);
@@ -600,6 +644,7 @@ static void *decoder_main(void *arg)
         if (c.stop) halt();
         if (c.play) begin(c.path, c.id, c.pos, c.start_paused);
         else if (c.seek) do_seek(c.pos);
+        else if (c.regain) do_regain();
         free(c.path);
         wait_ms = work();
 
@@ -715,6 +760,15 @@ void player_seek(double seconds)
 
 void player_set_volume(float linear) { atomic_store(&P.volume, CLAMP(linear, 0.0f, 1.0f)); }
 
+void player_set_gain_mode(gain_mode mode)
+{
+    if (atomic_exchange(&P.gain_mode, (int)mode) == (int)mode) return;
+    pthread_mutex_lock(&P.mx);
+    P.cmd.regain = true;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
 void player_get_status(player_status *st)
 {
     *st = (player_status){0};
@@ -728,6 +782,8 @@ void player_get_status(player_status *st)
         st->id = s->id;
         st->serial = s->serial;
         st->info = s->info;
+        st->leveled = s->leveled;
+        st->gain_db = s->gain_db;
         st->position = (double)(s->base + (pos > s->start ? pos - s->start : 0)) / s->info.rate;
         if (s->info.frames) {
             st->duration = (double)s->info.frames / s->info.rate;

@@ -10,6 +10,11 @@ source, so there is nothing to install besides the program itself.
 - **Gapless playback** between tracks with the same sample rate
 - **File browser, play queue and playlists** side by side, with marking,
   moving, sorting, filtering and 50 levels of undo
+- **Search over the whole music library** while you type; 30 000 songs take
+  a few milliseconds
+- **Even loudness** from ReplayGain and R128 tags, by album or by track
+- **Media keys and desktop controls** through MPRIS, and control from scripts
+  with commands such as `dcamp --next`
 - **Seven visualizers:** spectrum, mirrored stereo spectrum, wave, spectrogram,
   stereo field, VU meter and fire
 - **14 colour themes** with live preview, plus your own
@@ -68,6 +73,8 @@ Press `?` in the program for all keys. The most important ones:
 | `+` `-` `m`     | volume, mute                                                |
 | `s` `r`         | shuffle, repeat                                             |
 | `1` `2` `3` `4` | files, playlists, queue, visualizer; `Tab` switches panels  |
+| `5`             | search the music library                                    |
+| `M`             | even out loudness by album, by track, or not at all         |
 | `t`             | choose a theme                                              |
 | `v` `f` `b`     | visualizer style, full screen, show or hide the panel       |
 | `/` `Esc`       | filter the list, clear the filter                           |
@@ -85,16 +92,45 @@ duplicates, `u` and `U` undo and redo. `w` saves the queue as a playlist.
 editing. Changes are saved immediately. `N`, `R` and `d` create, rename and
 delete.
 
+### Searching the library
+
+`5` opens the search. Type words from the title, artist, album or path in any
+order, choose with the arrow keys and press `Enter`. After that `Enter` plays the
+track, `a` adds it to the queue, `i` makes it the next one, and `/` changes the
+search.
+
+The library is the music folder of your desktop, usually `~/Music`. To use another
+one, open it in the file browser and press `L`, or start with `--library DIR`.
+Tags are read once and kept in a cache; later only changed files are read.
+
+### Control from the command line
+
+These commands act on the player that is already running, so they can be bound to
+keys in a window manager or used in scripts:
+
+```sh
+dcamp --toggle                 # also --play, --pause, --stop, --quit
+dcamp --next                   # or --prev
+dcamp --seek +30               # or a time such as 1:30
+dcamp --volume -5              # or a level such as 60
+dcamp --add ~/Music/Album      # to the end of the queue
+dcamp --status                 # key=value lines: state, title, artist, ...
+```
+
+On desktops with MPRIS support the media keys and the player controls in the panel
+work without any setup, and so does `playerctl`.
+
 ## Files
 
 | Path                                   | Content                                      |
 |----------------------------------------|----------------------------------------------|
 | `~/.local/share/dcamp/playlists/`      | playlists as ordinary `.m3u8` files          |
 | `~/.local/state/dcamp/`                | settings, queue and position, saved on exit  |
+| `~/.cache/dcamp/library`               | search index, can be deleted at any time     |
 | `~/.config/dcamp/themes/*.theme`       | your own themes                              |
 
-The `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME` variables are
-respected.
+The `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_CONFIG_HOME`
+variables are respected.
 
 ### Custom themes
 
@@ -124,6 +160,8 @@ gradient3    = #f0e08a
 - AAC/M4A, WMA and network streams are not supported.
 - The player does not resample. If neighbouring tracks have different sample
   rates, the sound device is reopened between them, which causes a short pause.
+- Loudness is evened out only for files that carry ReplayGain or R128 tags. The
+  player does not write them; tools such as `rsgain` do.
 - Multichannel files are mixed down to stereo.
 - Run-time SIMD selection (SSE4.1, AVX2) is built in for x86-64. Other
   processors use the portable C code.
@@ -131,5 +169,9 @@ gradient3    = #f0e08a
   `16` or `none`. `NO_COLOR` is respected.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the program works and
-[third_party/README.md](third_party/README.md) for the bundled libraries and
-their licenses.
+[third_party/README.md](third_party/README.md) for the bundled libraries.
+
+## License
+
+dcamp is released under the [MIT License](LICENSE). The bundled libraries keep
+their own licenses, listed in [third_party/README.md](third_party/README.md).

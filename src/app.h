@@ -6,6 +6,7 @@
 #ifndef APP_H
 #define APP_H
 
+#include "library.h"
 #include "player.h"
 #include "playlist.h"
 #include "term.h"
@@ -13,7 +14,7 @@
 #include "vis.h"
 #include "worker.h"
 
-typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT } left_mode;
+typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH } left_mode;
 typedef enum { FOCUS_LEFT, FOCUS_QUEUE } focus_side;
 typedef enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE } repeat_mode;
 typedef enum { MODAL_NONE, MODAL_HELP, MODAL_MENU, MODAL_PROMPT } modal_kind;
@@ -56,6 +57,7 @@ typedef struct {
     char text[2048];
     int cur;    /* byte offset */
     bool paths; /* Tab completes file names */
+    bool browse; /* Up and Down move in the list */
     void (*on_accept)(const char *text);
     void (*on_change)(const char *text); /* optional */
     void (*on_cancel)(void);             /* optional */
@@ -82,6 +84,15 @@ typedef struct {
     char *edit_path;
     view edit_view;
 
+    /* search in the library */
+    char *library; /* its folder, NULL if unknown */
+    char query[256];
+    tracklist found;
+    view found_view;
+    int found_total; /* may exceed the number of tracks shown */
+    bool found_stale; /* a newer index is available */
+    uint64_t scan_time;
+
     /* queue and playback */
     tracklist queue;
     view queue_view;
@@ -97,6 +108,9 @@ typedef struct {
     bool shuffle;
     int volume; /* percent */
     bool muted;
+    gain_mode gain;
+    unsigned jumps;        /* counts seeks, for mpris.c */
+    unsigned tags_version; /* counts arrivals of tags */
     player_status st;
 
     /* dialogs */
@@ -118,7 +132,7 @@ typedef struct {
     /* rectangles of the last frame, for the mouse */
     struct {
         rect left, queue, progress, volume, vis, menu;
-        rect tabs[4];
+        rect tabs[5];
     } hit;
 } app;
 
@@ -148,6 +162,7 @@ tracklist *app_tracks(void); /* list in the focused panel, or NULL */
 /* rekey: the user picked the track, so it restarts the shuffle history. */
 void app_play(track *t, double start, bool rekey);
 void app_toggle_pause(void);
+void app_set_playing(bool on); /* starts, resumes or pauses */
 void app_stop(void);
 void app_next(void);
 void app_prev(void);
@@ -156,7 +171,8 @@ void app_seek_to(double seconds);
 void app_set_volume(int percent);
 void app_toggle_mute(void);
 void app_set_shuffle(bool on);
-void app_cycle_repeat(void);
+void app_set_repeat(repeat_mode mode);
+void app_set_gain(gain_mode mode);
 
 /* ------------------------------------------------- files and playlists --- */
 void app_open_dir(const char *path, const char *select);
@@ -173,6 +189,10 @@ void app_close_edit(void);
 void app_append_to_playlist(const char *path, const tracklist *src);
 void app_dirs_to_playlist(const char *path, strlist dirs); /* takes ownership */
 char *app_list_path(const char *name);
+/* Shows the search panel and brings the index up to date. */
+void app_open_search(void);
+void app_search(const char *query);
+void app_set_library(const char *path);
 /* Wrap every change of a list: undo, saving playlists, the next track. */
 void app_edit_begin(tracklist *l);
 void app_edit_end(tracklist *l);

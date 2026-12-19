@@ -29,4 +29,8 @@ result *worker_take(void);
 void result_free(result *r);
 bool worker_busy(void);
 
+/* Collects the audio files below a folder in natural order, on the calling
+ * thread. Gives up early when *stop becomes true. */
+void walk_audio(const char *path, strlist *out, const _Atomic bool *stop);
+
 #endif

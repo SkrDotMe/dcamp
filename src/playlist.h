@@ -25,6 +25,7 @@ typedef struct {
 } track;
 
 track *track_new(const char *path);
+track *track_clone(const track *t); /* an independent copy */
 track *track_ref(track *t);
 void track_unref(track *t);
 /* "Artist - Title", or the file name without its extension. */

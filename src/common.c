@@ -232,6 +232,14 @@ uint32_t cp_fold(uint32_t c)
     return c;
 }
 
+void str_fold(buf *b, const char *s)
+{
+    while (*s) {
+        char c[4];
+        buf_add(b, c, (size_t)utf8_put(c, cp_fold(utf8_next(&s))));
+    }
+}
+
 bool str_contains_fold(const char *hay, const char *needle)
 {
     if (!*needle) return true;
@@ -414,10 +422,75 @@ static char *xdg(const char *var, const char *fallback)
 char *dir_config(void) { return xdg("XDG_CONFIG_HOME", ".config"); }
 char *dir_data(void) { return xdg("XDG_DATA_HOME", ".local/share"); }
 char *dir_state(void) { return xdg("XDG_STATE_HOME", ".local/state"); }
+char *dir_cache(void) { return xdg("XDG_CACHE_HOME", ".cache"); }
+
+char *dir_music(void)
+{
+    const char *home = getenv("HOME"), *config = getenv("XDG_CONFIG_HOME");
+    if (!home || !*home) return NULL;
+    /* Desktops translate the folder name and record it in this file. */
+    char *file = config && config[0] == '/' ? path_join(config, "user-dirs.dirs")
+                                            : path_join(home, ".config/user-dirs.dirs");
+    char *text = read_file(file, 1 << 16, NULL), *found = NULL, *save;
+    free(file);
+    static const char key[] = "XDG_MUSIC_DIR=\"";
+    for (char *l = text ? strtok_r(text, "\n", &save) : NULL; l; l = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(l, key, sizeof key - 1)) continue;
+        l += sizeof key - 1;
+        l[strcspn(l, "\"")] = 0;
+        free(found);
+        if (!strncmp(l, "$HOME/", 6) && l[6]) found = path_join(home, l + 6); /* bare $HOME: disabled */
+        else found = l[0] == '/' ? xstrdup(l) : NULL;
+    }
+    free(text);
+    if (!found || !path_is_dir(found)) {
+        free(found);
+        found = path_join(home, "Music");
+        if (!path_is_dir(found)) {
+            free(found);
+            found = NULL;
+        }
+    }
+    return found;
+}
+
+void percent_decode(char *s)
+{
+    char *o = s;
+    for (; *s; s++) {
+        unsigned v;
+        if (*s == '%' && s[1] && s[2] && sscanf(s + 1, "%2x", &v) == 1 && v) {
+            *o++ = (char)v;
+            s += 2;
+        } else {
+            *o++ = *s;
+        }
+    }
+    *o = 0;
+}
 
 void format_time(char *out, size_t n, double seconds)
 {
     long s = seconds > 0 ? (long)seconds : 0;
     if (s >= 3600) snprintf(out, n, "%ld:%02ld:%02ld", s / 3600, s / 60 % 60, s % 60);
     else snprintf(out, n, "%ld:%02ld", s / 60, s % 60);
+}
+
+bool parse_time(const char *s, double *seconds)
+{
+    double total = 0;
+    for (int part = 0; part < 3; part++) {
+        char *end;
+        if (*s < '0' || *s > '9') return false;
+        double v = strtod(s, &end);
+        if (part && v >= 60) return false;
+        total = total * 60 + v;
+        if (!*end) {
+            *seconds = total;
+            return total < 1e7;
+        }
+        if (*end != ':') return false;
+        s = end + 1;
+    }
+    return false;
 }

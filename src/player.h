@@ -11,6 +11,7 @@
 
 #include "common.h"
 #include "decoder.h"
+#include "tags.h"
 
 typedef enum { PLAYER_STOPPED, PLAYER_PLAYING, PLAYER_PAUSED } player_state;
 
@@ -22,6 +23,8 @@ typedef struct {
     double position; /* seconds, compensated for output latency */
     double duration; /* seconds, 0 if unknown */
     audio_info info;
+    bool leveled;    /* ReplayGain is on and the file has loudness tags */
+    float gain_db;   /* change that it makes */
     const char *backend; /* "PulseAudio", "ALSA", ... */
 } player_status;
 
@@ -39,6 +42,9 @@ void player_set_paused(bool paused);
 void player_stop(void);
 void player_seek(double seconds);
 void player_set_volume(float linear);
+
+/* ReplayGain. Takes effect at once, also on audio that is already queued. */
+void player_set_gain_mode(gain_mode mode);
 
 void player_get_status(player_status *st);
 /* Takes one error from the queue. *id is 0 if it concerns the device. */

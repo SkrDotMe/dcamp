@@ -18,6 +18,17 @@ track *track_new(const char *path)
     return t;
 }
 
+track *track_clone(const track *t)
+{
+    track *c = track_new(t->path);
+    if (t->title) c->title = xstrdup(t->title);
+    if (t->artist) c->artist = xstrdup(t->artist);
+    if (t->album) c->album = xstrdup(t->album);
+    c->number = t->number;
+    c->duration = t->duration;
+    return c;
+}
+
 track *track_ref(track *t)
 {
     if (t) atomic_fetch_add_explicit(&t->refs, 1, memory_order_relaxed);
@@ -316,21 +327,6 @@ bool playlist_is_name(const char *name)
 {
     const char *e = path_ext(name);
     return !strcasecmp(e, "m3u") || !strcasecmp(e, "m3u8");
-}
-
-static void percent_decode(char *s)
-{
-    char *o = s;
-    for (; *s; s++) {
-        unsigned v;
-        if (*s == '%' && s[1] && s[2] && sscanf(s + 1, "%2x", &v) == 1 && v) {
-            *o++ = (char)v;
-            s += 2;
-        } else {
-            *o++ = *s;
-        }
-    }
-    *o = 0;
 }
 
 bool playlist_load(tracklist *l, const char *path)

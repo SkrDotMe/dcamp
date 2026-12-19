@@ -10,12 +10,14 @@ const help_line help_lines[] = {
     {NULL, "Playback"},
     {"Space", "play or pause"},
     {"n  p", "next / previous track"},
-    {"[  ]", "back / forward 5 seconds (in the queue also Left, Right)"},
+    {"[  ]", "back / forward 5 seconds (queue: also Left, Right)"},
     {"{  }", "back / forward 1 minute"},
     {"+  -  m", "volume up / down, mute"},
+    {"M", "even out loudness: by album, by track, off"},
     {"s  r  0", "shuffle, repeat (off, all, one), stop"},
     {NULL, "View"},
     {"1 2 3 4  Tab", "files, playlists, queue, visualizer; switch panel"},
+    {"5  F", "search the whole music library"},
     {"v  V", "next / previous visualizer style"},
     {"f  b", "full screen visualizer, show or hide its panel"},
     {"t", "choose a theme with live preview"},
@@ -26,9 +28,15 @@ const help_line help_lines[] = {
     {"Enter", "open a folder, play a file or playlist now"},
     {"Left Right h l", "parent folder, open folder (also Backspace)"},
     {"a  i", "add to the queue, add as the next track"},
-    {"A", "play this folder from the cursor on, replacing the queue"},
+    {"A", "play this folder from the cursor on (new queue)"},
     {"P", "add to a playlist"},
     {"o  ~  .", "open a path, go home, show hidden files"},
+    {"L", "make this folder the library that 5 searches"},
+    {NULL, "Search"},
+    {"type", "words from title, artist, album or path, in any order"},
+    {"Up Down  Enter", "choose a result; return to the list"},
+    {"Enter  a  i  P", "then: play, add, add as next, add to a playlist"},
+    {"/  Left", "change the search, back to the files"},
     {NULL, "Queue and open playlist"},
     {"Enter", "play the track"},
     {"x  Ctrl-A", "mark one, mark all; commands act on all marked tracks"},
@@ -195,6 +203,14 @@ static void prompt_key(const event *ev)
     case CTRL('c'):
         A.modal = MODAL_NONE;
         if (p->on_cancel) p->on_cancel();
+        return;
+    case KEY_UP: case KEY_DOWN: case KEY_PGUP: case KEY_PGDN:
+        if (p->browse) {
+            view *v = app_view();
+            int step = ev->key == KEY_UP || ev->key == KEY_DOWN ? 1 : MAX(A.hit.left.h - 1, 1);
+            if (ev->key == KEY_UP || ev->key == KEY_PGUP) step = -step;
+            v->cur = CLAMP(v->cur + step, 0, MAX(v->n - 1, 0));
+        }
         return;
     case KEY_LEFT: p->cur = char_left(p->text, cur); break;
     case KEY_RIGHT: p->cur = char_right(p->text, cur); break;
@@ -391,6 +407,18 @@ static void filter_changed(const char *text)
 
 static void filter_cancelled(void) { filter_changed(""); }
 
+static char last_query[sizeof A.query];
+static void search_cancelled(void) { app_search(last_query); }
+
+static void open_search_prompt(void)
+{
+    memcpy(last_query, A.query, sizeof last_query);
+    open_prompt("Search:", A.query, NULL);
+    A.prompt.browse = true;
+    A.prompt.on_change = app_search;
+    A.prompt.on_cancel = search_cancelled;
+}
+
 static void open_path_accepted(const char *text)
 {
     if (*text) app_open_path(text);
@@ -416,6 +444,10 @@ static void show_tab(int i)
         A.focus = FOCUS_LEFT;
     }
     if (i == 2) A.focus = FOCUS_QUEUE;
+    if (i == 4) {
+        app_open_search();
+        if (A.library) open_search_prompt();
+    }
 }
 
 static void go_up(void)
@@ -505,6 +537,28 @@ static void add_to_playlist(void)
     if (A.lists.n) A.menu.cur = 1;
 }
 
+/* Plays a file. One that is in the queue already is not added again. */
+static void play_now(const char *path, track *t)
+{
+    for (int k = 0; k < A.queue.n; k++) {
+        track *known = A.queue.v[k];
+        if (strcmp(known->path, path)) continue;
+        app_play(known, 0, true);
+        view_show(&A.queue_view, k);
+        return;
+    }
+    if (t) {
+        tracklist one = {0};
+        tl_append(&one, t);
+        app_add_tracks(&one, ADD_PLAY);
+        tl_free(&one);
+    } else {
+        strlist l = {0};
+        strlist_push(&l, xstrdup(path));
+        app_add_paths(l, ADD_PLAY);
+    }
+}
+
 static void activate(void)
 {
     int i = view_index(app_view());
@@ -517,6 +571,8 @@ static void activate(void)
         free(path);
     } else if (A.left == LEFT_EDIT) {
         app_load_playlist(A.edit_path, i);
+    } else if (A.left == LEFT_SEARCH) {
+        play_now(A.found.v[i]->path, A.found.v[i]);
     } else {
         const entry *e = &A.files.v[i];
         if (e->type == ENTRY_UP) {
@@ -529,18 +585,7 @@ static void activate(void)
         } else if (e->type == ENTRY_LIST) {
             app_load_playlist(path, 0);
         } else {
-            /* Do not pile up copies when the same file is played again. */
-            track *known = NULL;
-            for (int k = 0; k < A.queue.n && !known; k++)
-                if (!strcmp(A.queue.v[k]->path, path)) known = A.queue.v[k];
-            if (known) {
-                app_play(known, 0, true);
-                view_show(&A.queue_view, tl_index(&A.queue, known));
-            } else {
-                strlist l = {0};
-                strlist_push(&l, xstrdup(path));
-                app_add_paths(l, ADD_PLAY);
-            }
+            play_now(path, NULL);
         }
         free(path);
     }
@@ -574,7 +619,7 @@ static void move_selection(int dir)
     tracklist *l = app_tracks();
     view *v = app_view();
     int i = view_index(v);
-    if (!l || i < 0) return;
+    if (!l || i < 0 || l == &A.found) return;
     if (v->filter[0]) {
         toast("Clear the filter (Esc) before moving tracks");
         return;
@@ -654,7 +699,8 @@ static bool global_key(const event *ev)
     case '-': case '_': app_set_volume(A.volume - 5); break;
     case 'm': app_toggle_mute(); break;
     case 's': app_set_shuffle(!A.shuffle); break;
-    case 'r': app_cycle_repeat(); break;
+    case 'r': app_set_repeat((A.repeat + 1) % 3); break;
+    case 'M': app_set_gain((gain_mode)((A.gain + 2) % 3)); break;
     case '0': app_stop(); break;
     case 'v': set_vis(1); break;
     case 'V': set_vis(-1); break;
@@ -665,7 +711,8 @@ static bool global_key(const event *ev)
     case 'q': case CTRL('c'): A.quit = true; break;
     case CTRL('l'): scr_invalidate(); break;
     case CTRL('z'): term_suspend(); break;
-    case '1': case '2': case '3': case '4': show_tab((int)ev->key - '1'); break;
+    case '1': case '2': case '3': case '4': case '5': show_tab((int)ev->key - '1'); break;
+    case 'F': show_tab(4); break;
     case KEY_ESC: escape(); break;
     case 'o':
         open_prompt("Open:", "", open_path_accepted);
@@ -685,6 +732,7 @@ static void files_key(uint32_t key)
         if (i >= 0 && A.files.v[i].type <= ENTRY_DIR) activate();
         break;
     case 'A': app_play_folder(i); break;
+    case 'L': app_set_library(A.dir); break;
     case '~': app_open_dir("~", NULL); break;
     case '.': {
         char *keep = i >= 0 ? xstrdup(A.files.v[i].name) : NULL;
@@ -730,6 +778,10 @@ static void playlists_key(uint32_t key)
 static void tracks_key(uint32_t key)
 {
     bool queue = A.focus == FOCUS_QUEUE;
+    if (!queue && A.left == LEFT_SEARCH) { /* results cannot be edited */
+        if (key == KEY_LEFT || key == 'h' || key == KEY_BACKSPACE) A.left = LEFT_FILES;
+        return;
+    }
     switch (key) {
     case KEY_LEFT: case 'h':
         if (queue) app_seek_by(-5);
@@ -790,7 +842,12 @@ static void main_key(const event *ev)
         else toast("The queue is empty");
         return;
     case '/':
+        if (A.focus == FOCUS_LEFT && A.left == LEFT_SEARCH) {
+            if (A.library) open_search_prompt();
+            return;
+        }
         open_prompt("Filter:", v->filter, NULL);
+        A.prompt.browse = true;
         A.prompt.on_change = filter_changed;
         A.prompt.on_cancel = filter_cancelled;
         return;
@@ -833,7 +890,7 @@ static void main_press(const event *ev, bool drag)
     }
     if (drag) return;
     bool twice = double_click(x, y);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         if (within(A.hit.tabs[i], x, y)) {
             show_tab(i);
             return;
@@ -871,9 +928,10 @@ static void mouse(const event *ev)
         if (ev->type != EV_WHEEL) {
             main_press(ev, ev->type == EV_DRAG);
         } else if (within(A.hit.left, x, y) || within(A.hit.queue, x, y)) {
-            view *v = &A.queue_view;
-            if (within(A.hit.left, x, y))
-                v = A.left == LEFT_FILES ? &A.files_view : A.left == LEFT_EDIT ? &A.edit_view : &A.lists_view;
+            focus_side keep = A.focus;
+            A.focus = within(A.hit.left, x, y) ? FOCUS_LEFT : FOCUS_QUEUE;
+            view *v = app_view();
+            A.focus = keep;
             v->cur = CLAMP(v->cur + ev->delta * 3, 0, MAX(v->n - 1, 0));
         } else {
             app_set_volume(A.volume - ev->delta * 5);

@@ -28,6 +28,16 @@ typedef struct {
 void strlist_push(strlist *l, char *owned);
 void strlist_free(strlist *l);
 
+/* Growable byte buffer; always followed by a NUL that is not counted. */
+typedef struct {
+    char *p;
+    size_t n, cap;
+} buf;
+
+void buf_add(buf *b, const void *data, size_t n);
+void buf_str(buf *b, const char *s);
+void buf_printf(buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
 uint64_t now_ns(void); /* monotonic clock */
 uint32_t rng_next(void); /* UI thread only */
 
@@ -43,6 +53,8 @@ int str_width(const char *s);
 /* Simple case folding for Latin, Greek and Cyrillic. */
 uint32_t cp_fold(uint32_t cp);
 bool str_contains_fold(const char *hay, const char *needle);
+/* Appends the case-folded form of s. */
+void str_fold(buf *b, const char *s);
 /* Case-insensitive comparison in which "2" sorts before "10". */
 int natural_cmp(const char *a, const char *b);
 
@@ -65,17 +77,14 @@ bool write_file(const char *path, const char *data, size_t len);
 char *dir_config(void);
 char *dir_data(void);
 char *dir_state(void);
+char *dir_cache(void);
+/* The music folder of the desktop or ~/Music; NULL if neither exists. */
+char *dir_music(void);
+/* Decodes %XX sequences in place. */
+void percent_decode(char *s);
 
 void format_time(char *out, size_t n, double seconds);
-
-/* Growable byte buffer. */
-typedef struct {
-    char *p;
-    size_t n, cap;
-} buf;
-
-void buf_add(buf *b, const void *data, size_t n);
-void buf_str(buf *b, const char *s);
-void buf_printf(buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* Reads "S", "M:SS" or "H:MM:SS". */
+bool parse_time(const char *s, double *seconds);
 
 #endif
