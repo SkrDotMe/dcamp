@@ -19,6 +19,8 @@ source, so there is nothing to install besides the program itself.
 
 ## Screenshots
 
+![Animation: spectrum, mirrored spectrum, stereo field, spectrogram and fire, each in another theme](docs/screenshots/visualizers.webp)
+
 | | |
 |---|---|
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
