@@ -1,0 +1,453 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "app.h"
+
+#define MIN_TWO_PANELS 76 /* narrower terminals show one panel at a time */
+#define FOOTER_ROWS 3
+
+static style normal(void) { return (style){TH.fg, TH.bg, 0}; }
+static style dim(void) { return (style){TH.dim, TH.bg, 0}; }
+static style accent(void) { return (style){TH.accent, TH.bg, ATTR_BOLD}; }
+
+/* -------------------------------------------------------------- panels --- */
+
+static rect inner(rect r) { return (rect){r.x + 1, r.y + 1, MAX(r.w - 2, 0), MAX(r.h - 2, 0)}; }
+
+/* Frame with a title on the left and a summary on the right. */
+static void panel(rect r, const char *title, const char *info, bool focused)
+{
+    style b = {focused ? TH.accent : TH.border, TH.bg, 0};
+    style t = focused ? accent() : (style){TH.dim, TH.bg, ATTR_BOLD};
+    int info_w = info ? str_width(info) : 0;
+    bool fits = info_w && r.w > info_w + 16;
+    char shown[512];
+    snprintf(shown, sizeof shown, "%s", title);
+    if (fits && str_width(title) > r.w - info_w - 11) {
+        /* Keep the end of a long path, it says more than the beginning. */
+        const char *s = title;
+        while (*s && str_width(s) > r.w - info_w - 12) utf8_next(&s);
+        snprintf(shown, sizeof shown, "\xe2\x80\xa6%s", s);
+    }
+    scr_box(r, b, shown, t);
+    if (fits) {
+        int x = r.x + r.w - info_w - 4;
+        scr_put(x, r.y, ' ', dim());
+        scr_text(x + 1, r.y, info_w, info, dim());
+        scr_put(x + 1 + info_w, r.y, ' ', dim());
+    }
+}
+
+static void scrollbar(rect r, int top, int rows, int total, bool focused)
+{
+    if (total <= rows || rows < 2) return;
+    int size = MAX(rows * rows / total, 1);
+    int pos = (int)((long)top * (rows - size) / MAX(total - rows, 1));
+    for (int i = 0; i < size; i++)
+        scr_put(r.x + r.w - 1, r.y + 1 + pos + i, 0x2503, (style){focused ? TH.accent : TH.dim, TH.bg, 0});
+}
+
+static void filter_badge(rect r, const view *v)
+{
+    if (!v->filter[0] || r.w < 14) return;
+    char t[160];
+    snprintf(t, sizeof t, " /%s (%d) ", v->filter, v->n);
+    int w = MIN(str_width(t), r.w - 4);
+    scr_field(r.x + 2, r.y + r.h - 1, w, t, (style){TH.warn, TH.bg, 0});
+}
+
+static void empty_text(rect in, const char *const *lines, int n)
+{
+    int y = in.y + MAX((in.h - n) / 2, 0);
+    for (int i = 0; i < n && y < in.y + in.h; i++, y++) {
+        int w = MIN(str_width(lines[i]), in.w);
+        scr_field(in.x + (in.w - w) / 2, y, w, lines[i], dim());
+    }
+}
+
+static style row_style(bool cursor, bool focused, color fg)
+{
+    if (cursor && focused) return (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD};
+    if (cursor) return (style){fg, color_mix(TH.bg, TH.sel_bg, 0.45f), 0};
+    return (style){fg, TH.bg, 0};
+}
+
+static void draw_entries(rect r, entries *e, view *v, const char *title, bool focused)
+{
+    rect in = inner(r);
+    char info[64];
+    int audio = 0, marked = 0;
+    for (int i = 0; i < e->n; i++) {
+        audio += e->v[i].type != ENTRY_UP && e->v[i].type != ENTRY_DIR;
+        marked += e->v[i].marked;
+    }
+    if (marked) snprintf(info, sizeof info, "%d marked", marked);
+    else snprintf(info, sizeof info, "%d %s%s", audio, e == &A.files ? "file" : "list", audio == 1 ? "" : "s");
+    panel(r, title, info, focused);
+    view_scroll(v, in.h);
+    for (int row = 0; row < in.h && v->top + row < v->n; row++) {
+        const entry *n = &e->v[v->map[v->top + row]];
+        bool cursor = v->top + row == v->cur;
+        color fg = n->marked ? TH.warn : n->type <= ENTRY_DIR ? TH.accent2 : n->type == ENTRY_LIST ? TH.accent : TH.fg;
+        style st = row_style(cursor, focused, fg);
+        int y = in.y + row, x = in.x;
+        scr_fill((rect){x, y, in.w, 1}, ' ', st);
+        if (n->marked) scr_put(x, y, 0x2713, st);
+        uint32_t icon = n->type == ENTRY_UP ? 0x2190 : n->type == ENTRY_DIR ? 0x25b8 : n->type == ENTRY_LIST ? 0x2261 : 0x266a;
+        scr_put(x + 1, y, icon, (style){cursor && focused ? st.fg : n->type == ENTRY_AUDIO ? TH.dim : fg, st.bg, 0});
+        char name[1024];
+        snprintf(name, sizeof name, "%s%s", n->name, n->type == ENTRY_DIR ? "/" : "");
+        scr_field(x + 3, y, in.w - 4, name, st);
+    }
+    scrollbar(r, v->top, in.h, v->n, focused);
+    filter_badge(r, v);
+}
+
+static void draw_tracks(rect r, tracklist *l, view *v, const char *title, bool focused)
+{
+    rect in = inner(r);
+    char info[96], t[32];
+    int marked = tl_marked(l);
+    format_time(t, sizeof t, tl_duration(l));
+    if (marked) snprintf(info, sizeof info, "%d marked", marked);
+    else snprintf(info, sizeof info, "%d track%s \xc2\xb7 %s", l->n, l->n == 1 ? "" : "s", t);
+    panel(r, title, info, focused);
+    view_scroll(v, in.h);
+
+    int num_w = l->n > 9999 ? 6 : l->n > 999 ? 5 : l->n > 99 ? 4 : 3, time_w = 8;
+    int text_w = in.w - num_w - 2 - time_w;
+    bool columns = text_w >= 48;
+    int artist_w = columns ? text_w * 2 / 5 : 0;
+    for (int row = 0; row < in.h && v->top + row < v->n; row++) {
+        int i = v->map[v->top + row], y = in.y + row, x = in.x;
+        const track *k = l->v[i];
+        bool cursor = v->top + row == v->cur, playing = k == A.current && l == &A.queue;
+        color fg = k->bad ? TH.dim : k->marked ? TH.warn : playing ? TH.playing : TH.fg;
+        style st = row_style(cursor, focused, fg);
+        if (playing || k->marked) st.fg = fg;
+        if (playing) st.attr |= ATTR_BOLD;
+        style sub = st;
+        if (!cursor && !playing && !k->marked) sub.fg = TH.dim;
+        scr_fill((rect){x, y, in.w, 1}, ' ', st);
+        char num[16];
+        snprintf(num, sizeof num, "%d", i + 1);
+        if (playing) scr_put(x + num_w - 1, y, A.st.state == PLAYER_PAUSED ? 0x2016 : 0x25b8, st);
+        else if (k->marked) scr_put(x + num_w - 1, y, 0x2713, st);
+        else if (k->bad) scr_put(x + num_w - 1, y, 0x2717, (style){TH.warn, st.bg, 0});
+        else scr_field_right(x, y, num_w, num, sub);
+        x += num_w + 1;
+        char label[1024];
+        if (columns && k->title && k->artist) {
+            scr_field(x, y, text_w - artist_w - 1, k->title, st);
+            scr_field(x + text_w - artist_w, y, artist_w - 1, k->artist, sub);
+        } else {
+            track_label(k, label, sizeof label);
+            scr_field(x, y, text_w - 1, label, st);
+        }
+        if (k->duration > 0) {
+            format_time(t, sizeof t, k->duration + 0.5);
+            scr_field_right(in.x + in.w - time_w - 1, y, time_w, t, sub);
+        }
+    }
+    scrollbar(r, v->top, in.h, v->n, focused);
+    filter_badge(r, v);
+}
+
+static void draw_left(rect r)
+{
+    bool focused = A.focus == FOCUS_LEFT;
+    A.hit.left = inner(r);
+    if (A.left == LEFT_FILES) {
+        char title[512];
+        const char *home = getenv("HOME");
+        size_t n = home ? strlen(home) : 0;
+        if (n > 1 && !strncmp(A.dir, home, n) && (A.dir[n] == '/' || !A.dir[n]))
+            snprintf(title, sizeof title, "~%s", A.dir + n);
+        else snprintf(title, sizeof title, "%s", A.dir);
+        draw_entries(r, &A.files, &A.files_view, title, focused);
+        if (A.files.n <= 1) {
+            static const char *const lines[] = {"No music here", "Backspace goes up, o opens a path"};
+            empty_text(inner(r), lines, 2);
+        }
+    } else if (A.left == LEFT_PLAYLISTS) {
+        draw_entries(r, &A.lists, &A.lists_view, "Playlists", focused);
+        if (!A.lists.n) {
+            static const char *const lines[] = {"No playlists yet", "", "N  create an empty one", "w  save the queue as one"};
+            empty_text(inner(r), lines, 4);
+        }
+    } else {
+        char title[512];
+        snprintf(title, sizeof title, "\xe2\x89\xa1 %s", path_base(A.edit_path));
+        draw_tracks(r, &A.edit, &A.edit_view, title, focused);
+        if (!A.edit.n) {
+            static const char *const lines[] = {"This playlist is empty", "Press P on files or tracks to add them"};
+            empty_text(inner(r), lines, 2);
+        }
+    }
+}
+
+static void draw_queue(rect r)
+{
+    A.hit.queue = inner(r);
+    draw_tracks(r, &A.queue, &A.queue_view, "Queue", A.focus == FOCUS_QUEUE);
+    if (!A.queue.n) {
+        static const char *const lines[] = {
+            "The queue is empty", "", "Enter  play the selected file", "a  add a file or a whole folder", "?  all keys",
+        };
+        empty_text(inner(r), lines, 5);
+    }
+}
+
+/* ------------------------------------------------------ header, footer --- */
+
+static void draw_header(int w)
+{
+    style bar = normal();
+    int x = 1;
+    x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
+    static const char *const tabs[] = {"Files", "Playlists", "Queue", "Visualizer"};
+    for (int i = 0; i < 4; i++) {
+        bool on = A.vis_full ? i == 3
+                  : i == 2   ? A.focus == FOCUS_QUEUE
+                             : A.focus == FOCUS_LEFT && (i == 0 ? A.left == LEFT_FILES : i == 1 && A.left != LEFT_FILES);
+        char t[32];
+        snprintf(t, sizeof t, " %d %s ", i + 1, tabs[i]);
+        int n = str_width(t);
+        A.hit.tabs[i] = (rect){x, 0, n, 1};
+        if (x + n < w) scr_text(x, 0, n, t, on ? (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD} : dim());
+        x += n;
+    }
+    char info[96];
+    snprintf(info, sizeof info, "%s%s", worker_busy() ? "scanning \xc2\xb7 " : "", TH.name);
+    int n = str_width(info);
+    if (x + n + 3 < w) scr_text(w - n - 1, 0, n, info, dim());
+    (void)bar;
+}
+
+static void format_audio(char *out, size_t n)
+{
+    const audio_info *i = &A.st.info;
+    char khz[16], rate[24] = "";
+    if (i->rate % 1000) snprintf(khz, sizeof khz, "%.1f", i->rate / 1000.0);
+    else snprintf(khz, sizeof khz, "%u", i->rate / 1000);
+    if (i->kbps) snprintf(rate, sizeof rate, " \xc2\xb7 %u kb/s", i->kbps);
+    snprintf(out, n, "%s \xc2\xb7 %s kHz%s", format_name(i->format), khz, rate);
+}
+
+static void draw_now_playing(int y, int w)
+{
+    bool active = A.st.state != PLAYER_STOPPED;
+    uint32_t icon = A.st.state == PLAYER_PLAYING ? 0x25b6 : active ? 0x2016 : 0x25a0;
+    scr_put(1, y, icon, (style){active ? TH.playing : TH.dim, TH.bg, ATTR_BOLD});
+    char info[96] = "";
+    if (active && A.st.info.rate) format_audio(info, sizeof info);
+    int right = str_width(info);
+    if (right + 30 > w) right = 0;
+    int x = 3, end = w - right - 2;
+    const track *t = A.current;
+    if (!t) {
+        scr_text(x, y, end - x, "Nothing playing", dim());
+    } else {
+        char label[1024];
+        if (t->title) snprintf(label, sizeof label, "%s", t->title);
+        else track_label(t, label, sizeof label);
+        int n = MIN(str_width(label), end - x);
+        scr_field(x, y, n, label, (style){TH.fg, TH.bg, ATTR_BOLD});
+        x += n;
+        snprintf(label, sizeof label, "%s%s%s%s", t->artist ? "  " : "", t->artist ? t->artist : "",
+                 t->album ? " \xc2\xb7 " : "", t->album ? t->album : "");
+        if (*label && x + 4 < end) scr_field(x, y, MIN(str_width(label), end - x), label, dim());
+    }
+    if (right) scr_text(w - right - 1, y, right, info, dim());
+}
+
+static void draw_progress(int y, int w)
+{
+    double pos = A.st.state == PLAYER_STOPPED ? A.resume_at : A.st.position;
+    double len = A.st.state == PLAYER_STOPPED ? (A.current ? (double)A.current->duration : 0) : A.st.duration;
+    char a[32], b[32], vol[24];
+    format_time(a, sizeof a, pos);
+    format_time(b, sizeof b, len);
+    if (A.muted) snprintf(vol, sizeof vol, "muted");
+    else snprintf(vol, sizeof vol, "%3d%%", A.volume);
+
+    int x = 1;
+    x += scr_text(x, y, 10, a, normal()) + 1;
+    bool wide = w >= 60;
+    int slider = wide ? 10 : 0;
+    /* right side: total time, modes, volume */
+    int vol_w = str_width(vol), tail = (int)strlen(b) + 2 + 4 + 2 + (slider ? slider + 1 : 0) + vol_w + 1;
+    int bar = MAX(w - x - tail - 1, 4);
+    double f = len > 0 ? CLAMP(pos / len, 0.0, 1.0) : 0;
+    int knob = (int)(f * (bar - 1) + 0.5);
+    A.hit.progress = (rect){x, y, bar, 1};
+    for (int i = 0; i < bar; i++) {
+        if (i == knob && len > 0) scr_put(x + i, y, 0x25cf, accent());
+        else if (i < knob) scr_put(x + i, y, 0x2501, (style){color_mix(TH.accent2, TH.accent, (float)i / (float)bar), TH.bg, 0});
+        else scr_put(x + i, y, 0x2500, (style){TH.border, TH.bg, 0});
+    }
+    x += bar + 1;
+    x += scr_text(x, y, 10, b, dim()) + 2;
+    scr_put(x, y, 0x21c4, (style){A.shuffle ? TH.accent : TH.border, TH.bg, ATTR_BOLD});
+    scr_put(x + 2, y, 0x21bb, (style){A.repeat ? TH.accent : TH.border, TH.bg, ATTR_BOLD});
+    if (A.repeat == REPEAT_ONE) scr_put(x + 3, y, '1', accent());
+    x += 6;
+    A.hit.volume = (rect){x, y, slider, 1};
+    if (slider) {
+        int fill = A.muted ? 0 : (A.volume * slider + 50) / 100;
+        for (int i = 0; i < slider; i++)
+            scr_put(x + i, y, 0x25ac, (style){i < fill ? TH.accent2 : TH.border, TH.bg, 0});
+        x += slider + 1;
+    }
+    scr_text(x, y, vol_w, vol, A.muted ? (style){TH.warn, TH.bg, 0} : dim());
+}
+
+/* "key text" pairs, separated by '|'. */
+static void draw_hints(int y, int w, const char *s)
+{
+    int x = 1;
+    while (*s) {
+        const char *end = strchr(s, '|');
+        size_t n = end ? (size_t)(end - s) : strlen(s);
+        const char *sp = memchr(s, ' ', n);
+        char key[32], text[64];
+        snprintf(key, sizeof key, "%.*s", (int)(sp ? sp - s : (long)n), s);
+        snprintf(text, sizeof text, "%.*s", (int)(sp ? s + n - sp : 0), sp ? sp : "");
+        int need = str_width(key) + str_width(text);
+        if (x + need >= w) return;
+        x += scr_text(x, y, w, key, (style){TH.accent, TH.bg, 0});
+        x += scr_text(x, y, w, text, dim()) + 2;
+        s = end ? end + 1 : s + n;
+    }
+}
+
+static void draw_prompt(int y, int w)
+{
+    const prompt *p = &A.prompt;
+    int x = 1 + scr_text(1, y, w / 2, p->label, accent()) + 1;
+    int room = w - x - 2;
+    /* Scroll horizontally so that the cursor stays visible. */
+    char before[sizeof p->text];
+    snprintf(before, sizeof before, "%.*s", p->cur, p->text);
+    const char *s = p->text;
+    int at = str_width(before);
+    while (at > room - 1 && *s) at -= cp_width(utf8_next(&s));
+    scr_text(x, y, room, s, normal());
+    scr_cursor(x + at, y);
+}
+
+static void draw_last_row(int y, int w)
+{
+    if (A.modal == MODAL_PROMPT) {
+        draw_prompt(y, w);
+    } else if (A.toast_until) {
+        scr_field(1, y, w - 2, A.toast, (style){A.toast_error ? TH.warn : TH.fg, TH.bg, A.toast_error ? ATTR_BOLD : 0});
+    } else if (A.vis_full) {
+        draw_hints(y, w, "v next style|t theme|f back|Space pause|n/p track|\xe2\x86\x90/\xe2\x86\x92 seek|+/- volume|? help");
+    } else if (A.focus == FOCUS_QUEUE) {
+        draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
+    } else if (A.left == LEFT_FILES) {
+        draw_hints(y, w, "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|o path|v style|t theme|? help|q quit");
+    } else if (A.left == LEFT_PLAYLISTS) {
+        draw_hints(y, w, "Enter play|\xe2\x86\x92 edit|a add to queue|N new|R rename|d delete|/ find|? help|q quit");
+    } else {
+        draw_hints(y, w, "\xe2\x86\x90 back|Enter play|d remove|J/K move|x mark|S sort|u undo|a add to queue|? help");
+    }
+}
+
+/* ------------------------------------------------------------- dialogs --- */
+
+static rect dialog(int w, int h, const char *title)
+{
+    int sw = term_width(), sh = term_height();
+    w = MIN(w, sw);
+    h = MIN(h, sh - 2);
+    rect r = {(sw - w) / 2, MAX((sh - h) / 2 - 1, 0), w, h};
+    scr_fill(r, ' ', normal());
+    scr_box(r, (style){TH.accent, TH.bg, 0}, title, accent());
+    return r;
+}
+
+static void draw_menu(void)
+{
+    menu *m = &A.menu;
+    int n = (int)m->items.n, w = str_width(m->title) + 10;
+    for (int i = 0; i < n; i++) w = MAX(w, str_width(m->items.v[i]) + 8);
+    rect r = dialog(MIN(w, term_width() - 4), MIN(n + 2, term_height() - 5), m->title), in = inner(r);
+    A.hit.menu = in;
+    m->top = CLAMP(m->top, MAX(m->cur - in.h + 1, 0), m->cur);
+    m->top = CLAMP(m->top, 0, MAX(n - in.h, 0));
+    for (int i = 0; i < in.h && m->top + i < n; i++) {
+        bool on = m->top + i == m->cur;
+        style st = on ? (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD} : normal();
+        scr_fill((rect){in.x, in.y + i, in.w, 1}, ' ', st);
+        scr_field(in.x + 2, in.y + i, in.w - 3, m->items.v[m->top + i], st);
+    }
+    scrollbar(r, m->top, in.h, n, true);
+}
+
+static void draw_help(void)
+{
+    rect r = dialog(80, help_count + 2, "Keys \xc2\xb7 Esc closes"), in = inner(r);
+    A.hit.menu = in;
+    A.help_top = CLAMP(A.help_top, 0, MAX(help_count - in.h, 0));
+    for (int i = 0; i < in.h && A.help_top + i < help_count; i++) {
+        const help_line *h = &help_lines[A.help_top + i];
+        int y = in.y + i;
+        if (!h->keys) {
+            scr_text(in.x + 1, y, in.w - 2, h->text, (style){TH.accent2, TH.bg, ATTR_BOLD});
+        } else {
+            scr_text(in.x + 2, y, 20, h->keys, (style){TH.accent, TH.bg, 0});
+            scr_text(in.x + 23, y, in.w - 24, h->text, normal());
+        }
+    }
+    scrollbar(r, A.help_top, in.h, help_count, true);
+}
+
+/* ---------------------------------------------------------------- frame --- */
+
+void draw_all(float dt)
+{
+    int w = term_width(), h = term_height();
+    scr_clear(normal());
+    memset(&A.hit, 0, sizeof A.hit);
+    A.vis_alive = false;
+    if (w < 24 || h < 8) {
+        scr_text(0, 0, w, "Terminal too small", normal());
+        scr_flush();
+        return;
+    }
+    app_sync_views();
+    draw_header(w);
+    rect body = {0, 1, w, h - 1 - FOOTER_ROWS};
+
+    if (A.vis_full) {
+        A.hit.vis = (rect){1, 2, w - 2, body.h - 2};
+        A.vis_alive = vis_draw(A.vis, A.hit.vis, dt);
+    } else {
+        int strip = A.vis_strip && h >= 18 ? CLAMP(h / 4, 5, 14) : 0;
+        rect lists = {0, body.y, w, body.h - strip};
+        if (w >= MIN_TWO_PANELS) {
+            int lw = w * 2 / 5;
+            draw_left((rect){0, lists.y, lw, lists.h});
+            draw_queue((rect){lw, lists.y, w - lw, lists.h});
+        } else if (A.focus == FOCUS_LEFT) {
+            draw_left(lists);
+        } else {
+            draw_queue(lists);
+        }
+        if (strip) {
+            rect r = {0, lists.y + lists.h, w, strip};
+            panel(r, vis_name(A.vis), NULL, false);
+            A.hit.vis = (rect){2, r.y + 1, w - 4, strip - 2};
+            A.vis_alive = vis_draw(A.vis, A.hit.vis, dt);
+        }
+    }
+    draw_now_playing(h - 3, w);
+    draw_progress(h - 2, w);
+    draw_last_row(h - 1, w);
+    if (A.modal == MODAL_MENU) draw_menu();
+    if (A.modal == MODAL_HELP) draw_help();
+    scr_flush();
+}

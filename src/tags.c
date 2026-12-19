@@ -1,0 +1,347 @@
+#include "tags.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+#include "decoder.h"
+#include "dr_flac.h"
+#include "dr_mp3.h"
+#include "dr_wav.h"
+#include <opusfile.h>
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
+
+#define MAX_TEXT 1024 /* longest tag value kept, in bytes */
+
+void tags_free(tags *t)
+{
+    free(t->title);
+    free(t->artist);
+    free(t->album);
+    *t = (tags){0};
+}
+
+/* Stores a UTF-8 value, trimmed; the first non-empty value wins. */
+static void set_text(char **dst, const char *s, size_t n)
+{
+    if (*dst) return;
+    const char *end = memchr(s, 0, n);
+    if (end) n = (size_t)(end - s);
+    while (n && (unsigned char)s[0] <= ' ') s++, n--;
+    while (n && (unsigned char)s[n - 1] <= ' ') n--;
+    if (!n) return;
+    if (n > MAX_TEXT) {
+        n = MAX_TEXT;
+        while (n && ((unsigned char)s[n] & 0xc0) == 0x80) n--;
+    }
+    *dst = xstrndup(s, n);
+}
+
+/* ----------------------------------------------------- Vorbis comments --- */
+
+static void vorbis_comment(tags *t, const char *s, size_t n)
+{
+    const char *eq = memchr(s, '=', n);
+    if (!eq) return;
+    size_t klen = (size_t)(eq - s), vlen = n - klen - 1;
+#define KEY(k) (klen == sizeof(k) - 1 && !strncasecmp(s, k, klen))
+    if (KEY("TITLE")) set_text(&t->title, eq + 1, vlen);
+    else if (KEY("ARTIST")) set_text(&t->artist, eq + 1, vlen);
+    else if (KEY("ALBUM")) set_text(&t->album, eq + 1, vlen);
+    else if (KEY("TRACKNUMBER") && !t->track) {
+        char num[12] = {0};
+        memcpy(num, eq + 1, MIN(vlen, sizeof num - 1));
+        t->track = atoi(num);
+    }
+#undef KEY
+}
+
+static void flac_meta(void *user, drflac_metadata *m)
+{
+    tags *t = user;
+    if (m->type != DRFLAC_METADATA_BLOCK_TYPE_VORBIS_COMMENT) return;
+    drflac_vorbis_comment_iterator it;
+    drflac_init_vorbis_comment_iterator(&it, m->data.vorbis_comment.commentCount,
+                                            m->data.vorbis_comment.pComments);
+    uint32_t len;
+    const char *s;
+    while ((s = drflac_next_vorbis_comment(&it, &len))) vorbis_comment(t, s, len);
+}
+
+/* ----------------------------------------------------------------- ID3 --- */
+
+static uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint32_t syncsafe(const uint8_t *p)
+{
+    return (uint32_t)(p[0] & 0x7f) << 21 | (uint32_t)(p[1] & 0x7f) << 14 |
+           (uint32_t)(p[2] & 0x7f) << 7 | (p[3] & 0x7f);
+}
+
+/* Converts Latin-1 bytes to UTF-8. Text that already is valid UTF-8 with
+ * multi-byte sequences is kept, as many files are mislabelled that way. */
+static char *latin1_to_utf8(const uint8_t *s, size_t n)
+{
+    char *raw = xstrndup((const char *)s, n);
+    bool valid = true;
+    for (const char *p = raw; *p;)
+        if (utf8_next(&p) == 0xfffd) valid = false;
+    if (valid) return raw;
+    char *out = xmalloc(strlen(raw) * 2 + 1), *o = out;
+    for (const char *p = raw; *p; p++) o += utf8_put(o, (unsigned char)*p);
+    *o = 0;
+    free(raw);
+    return out;
+}
+
+static char *utf16_to_utf8(const uint8_t *s, size_t n, bool big)
+{
+    if (n >= 2 && ((s[0] == 0xff && s[1] == 0xfe) || (s[0] == 0xfe && s[1] == 0xff))) {
+        big = s[0] == 0xfe;
+        s += 2;
+        n -= 2;
+    }
+    char *out = xmalloc(n / 2 * 3 + 4), *o = out;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        uint32_t c = big ? (uint32_t)s[i] << 8 | s[i + 1] : (uint32_t)s[i + 1] << 8 | s[i];
+        if (!c) break;
+        if (c >= 0xd800 && c < 0xdc00 && i + 3 < n) {
+            uint32_t lo = big ? (uint32_t)s[i + 2] << 8 | s[i + 3] : (uint32_t)s[i + 3] << 8 | s[i + 2];
+            if (lo >= 0xdc00 && lo < 0xe000) {
+                c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+                i += 2;
+            }
+        }
+        if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
+        o += utf8_put(o, c);
+    }
+    *o = 0;
+    return out;
+}
+
+static void id3_frame(tags *t, const char *id, const uint8_t *p, size_t n)
+{
+    if (n < 2) return;
+#define ID(v2, v3) (!strcmp(id, v2) || !strcmp(id, v3))
+    int which = ID("TT2", "TIT2") ? 1 : ID("TP1", "TPE1") ? 2 : ID("TAL", "TALB") ? 3 : ID("TRK", "TRCK") ? 4 : 0;
+#undef ID
+    if (!which) return;
+    n = MIN(n, (size_t)MAX_TEXT * 4);
+    char *s;
+    switch (p[0]) {
+    case 1: s = utf16_to_utf8(p + 1, n - 1, false); break;
+    case 2: s = utf16_to_utf8(p + 1, n - 1, true); break;
+    case 3: s = xstrndup((const char *)p + 1, n - 1); break;
+    default: s = latin1_to_utf8(p + 1, n - 1); break;
+    }
+    if (which == 1) set_text(&t->title, s, strlen(s));
+    if (which == 2) set_text(&t->artist, s, strlen(s));
+    if (which == 3) set_text(&t->album, s, strlen(s));
+    if (which == 4 && !t->track) t->track = atoi(s);
+    free(s);
+}
+
+static size_t unsync(uint8_t *p, size_t n)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        p[o++] = p[i];
+        if (p[i] == 0xff && i + 1 < n && p[i + 1] == 0) i++;
+    }
+    return o;
+}
+
+static void id3v2(tags *t, uint8_t *p, size_t n, int ver, int flags)
+{
+    if ((flags & 0x80) && ver < 4) n = unsync(p, n);
+    size_t i = 0;
+    if ((flags & 0x40) && ver >= 3 && n >= 4) { /* extended header */
+        size_t skip = ver == 4 ? syncsafe(p) : (size_t)be32(p) + 4;
+        if (skip > n) return;
+        i = skip;
+    }
+    size_t head = ver == 2 ? 6 : 10;
+    while (i + head <= n && p[i]) {
+        char id[5] = {0};
+        memcpy(id, p + i, ver == 2 ? 3 : 4);
+        size_t len = ver == 2   ? (size_t)p[i + 3] << 16 | (size_t)p[i + 4] << 8 | p[i + 5]
+                     : ver == 4 ? syncsafe(p + i + 4)
+                                : be32(p + i + 4);
+        int fl = ver == 2 ? 0 : p[i + 9];
+        i += head;
+        if (len > n - i) return;
+        uint8_t *body = p + i;
+        size_t blen = len;
+        i += len;
+        if (ver == 3 && (fl & 0xc0)) continue; /* compressed or encrypted */
+        if (ver == 4) {
+            if (fl & 0x0c) continue;
+            if ((fl & 0x01) && blen >= 4) body += 4, blen -= 4; /* length indicator */
+            if (fl & 0x02) blen = unsync(body, blen);
+        }
+        id3_frame(t, id, body, blen);
+    }
+}
+
+static void id3v1(tags *t, FILE *f)
+{
+    uint8_t b[128];
+    if (fseek(f, -128, SEEK_END) || fread(b, 1, 128, f) != 128 || memcmp(b, "TAG", 3)) return;
+    char *s = latin1_to_utf8(b + 3, strnlen((char *)b + 3, 30));
+    set_text(&t->title, s, strlen(s));
+    free(s);
+    s = latin1_to_utf8(b + 33, strnlen((char *)b + 33, 30));
+    set_text(&t->artist, s, strlen(s));
+    free(s);
+    s = latin1_to_utf8(b + 63, strnlen((char *)b + 63, 30));
+    set_text(&t->album, s, strlen(s));
+    free(s);
+    if (!t->track && !b[125]) t->track = b[126];
+}
+
+typedef struct {
+    int kbps, rate, samples, size, side; /* side: offset of a Xing header */
+} mp3_header;
+
+static bool mp3_parse(const uint8_t *h, mp3_header *o)
+{
+    static const uint16_t rates[2][3][16] = {
+        /* MPEG-1, layers I, II, III */
+        {{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448},
+         {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},
+         {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}},
+        /* MPEG-2 and 2.5 */
+        {{0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256},
+         {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},
+         {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}},
+    };
+    static const int hz[3] = {44100, 48000, 32000};
+    if (h[0] != 0xff || (h[1] & 0xe0) != 0xe0) return false;
+    int ver = h[1] >> 3 & 3, layer = 4 - (h[1] >> 1 & 3), br = h[2] >> 4, sr = h[2] >> 2 & 3;
+    if (ver == 1 || layer == 4 || !br || br == 15 || sr == 3) return false;
+    bool lsf = ver != 3, mono = h[3] >> 6 == 3;
+    o->kbps = rates[lsf][layer - 1][br];
+    o->rate = hz[sr] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2);
+    o->samples = layer == 1 ? 384 : layer == 3 && lsf ? 576 : 1152;
+    int pad = h[2] >> 1 & 1;
+    o->size = layer == 1 ? (12000 * o->kbps / o->rate + pad) * 4 : o->samples / 8 * 1000 * o->kbps / o->rate + pad;
+    o->side = 4 + (lsf ? (mono ? 9 : 17) : (mono ? 17 : 32));
+    return o->size > 4;
+}
+
+static void read_mp3(const char *path, tags *t)
+{
+    FILE *f = fopen(path, "rbe");
+    if (!f) return;
+    uint8_t h[10];
+    long start = 0;
+    if (fread(h, 1, 10, f) == 10 && !memcmp(h, "ID3", 3) && h[3] >= 2 && h[3] <= 4) {
+        uint32_t n = syncsafe(h + 6);
+        start = 10 + (long)n + (h[3] == 4 && (h[5] & 0x10) ? 10 : 0);
+        /* Text frames precede cover art in practice; 1 MiB is plenty. */
+        size_t want = MIN(n, 1u << 20);
+        uint8_t *p = xmalloc(want);
+        size_t got = fread(p, 1, want, f);
+        id3v2(t, p, got, h[3], h[5]);
+        free(p);
+    }
+    if (!t->title || !t->artist) id3v1(t, f);
+
+    uint8_t b[8192];
+    struct stat st;
+    size_t n = fseek(f, start, SEEK_SET) ? 0 : fread(b, 1, sizeof b, f);
+    double bytes = fstat(fileno(f), &st) == 0 && st.st_size > start ? (double)(st.st_size - start) : 0;
+    for (size_t i = 0; i + 200 < n; i++) {
+        mp3_header m, next;
+        if (!mp3_parse(b + i, &m)) continue;
+        size_t after = i + (size_t)m.size;
+        if (after + 4 <= n && !mp3_parse(b + after, &next)) continue;
+        t->playable = true;
+        const uint8_t *x = b + i + m.side;
+        if ((!memcmp(x, "Xing", 4) || !memcmp(x, "Info", 4)) && (x[7] & 1))
+            t->duration = (float)((double)be32(x + 8) * m.samples / m.rate);
+        else if (!memcmp(b + i + 36, "VBRI", 4))
+            t->duration = (float)((double)be32(b + i + 36 + 14) * m.samples / m.rate);
+        else t->duration = (float)(bytes * 8.0 / (m.kbps * 1000.0));
+        break;
+    }
+    fclose(f);
+}
+
+/* ------------------------------------------------------- other formats --- */
+
+static void read_opus(const char *path, tags *t)
+{
+    int err;
+    OggOpusFile *of = op_open_file(path, &err);
+    if (!of) return;
+    t->playable = true;
+    ogg_int64_t total = op_pcm_total(of, -1);
+    if (total > 0) t->duration = (float)((double)total / 48000.0);
+    const OpusTags *ot = op_tags(of, -1);
+    for (int i = 0; ot && i < ot->comments; i++)
+        vorbis_comment(t, ot->user_comments[i], (size_t)ot->comment_lengths[i]);
+    op_free(of);
+}
+
+static void read_vorbis(const char *path, tags *t)
+{
+    int err;
+    stb_vorbis *v = stb_vorbis_open_filename(path, &err, NULL);
+    if (!v) return;
+    t->playable = true;
+    t->duration = stb_vorbis_stream_length_in_seconds(v);
+    stb_vorbis_comment c = stb_vorbis_get_comment(v);
+    for (int i = 0; i < c.comment_list_length; i++)
+        vorbis_comment(t, c.comment_list[i], strlen(c.comment_list[i]));
+    stb_vorbis_close(v);
+}
+
+static void read_flac(const char *path, tags *t)
+{
+    drflac *fl = drflac_open_file_with_metadata(path, flac_meta, t, NULL);
+    if (!fl) return;
+    t->playable = true;
+    if (fl->sampleRate) t->duration = (float)((double)fl->totalPCMFrameCount / fl->sampleRate);
+    drflac_close(fl);
+}
+
+static void read_wav(const char *path, tags *t)
+{
+    drwav w;
+    if (!drwav_init_file_with_metadata(&w, path, 0, NULL)) return;
+    t->playable = true;
+    if (w.sampleRate) t->duration = (float)((double)w.totalPCMFrameCount / w.sampleRate);
+    for (uint32_t i = 0; i < w.metadataCount; i++) {
+        const drwav_metadata *m = &w.pMetadata[i];
+        char **dst = m->type == drwav_metadata_type_list_info_title    ? &t->title
+                     : m->type == drwav_metadata_type_list_info_artist ? &t->artist
+                     : m->type == drwav_metadata_type_list_info_album  ? &t->album
+                                                                           : NULL;
+        if (!dst || !m->data.infoText.pString) continue;
+        char *s = latin1_to_utf8((const uint8_t *)m->data.infoText.pString, m->data.infoText.stringLength);
+        set_text(dst, s, strlen(s));
+        free(s);
+    }
+    drwav_uninit(&w);
+}
+
+void tags_read(const char *path, tags *t)
+{
+    *t = (tags){0};
+    switch (format_sniff(path)) {
+    case FMT_MP3: read_mp3(path, t); break;
+    case FMT_OPUS: read_opus(path, t); break;
+    case FMT_VORBIS: read_vorbis(path, t); break;
+    case FMT_FLAC: read_flac(path, t); break;
+    case FMT_WAV: read_wav(path, t); break;
+    case FMT_NONE: break;
+    }
+    if (!(t->duration > 0 && t->duration < 1e7f)) t->duration = 0;
+}

@@ -1,0 +1,50 @@
+/*
+ * Playback engine.
+ *
+ * A decoder thread fills a lock-free ring buffer that the audio callback
+ * drains. The callback never locks, allocates or makes system calls. Tracks
+ * with equal sample rates follow each other without a gap, and the device is
+ * opened at the rate of the file so that dcamp itself never resamples.
+ */
+#ifndef PLAYER_H
+#define PLAYER_H
+
+#include "common.h"
+#include "decoder.h"
+
+typedef enum { PLAYER_STOPPED, PLAYER_PLAYING, PLAYER_PAUSED } player_state;
+
+typedef struct {
+    player_state state;
+    bool busy;       /* a requested track has not started yet */
+    uint32_t id;     /* audible track, 0 if none */
+    uint32_t serial; /* changes with every track start, even on repeat */
+    double position; /* seconds, compensated for output latency */
+    double duration; /* seconds, 0 if unknown */
+    audio_info info;
+    const char *backend; /* "PulseAudio", "ALSA", ... */
+} player_status;
+
+/* null_output discards the audio in real time (no sound card needed). */
+bool player_init(bool null_output);
+void player_shutdown(void);
+/* Becomes readable whenever the state, the track or the error queue changes. */
+int player_event_fd(void);
+
+/* Replaces whatever is playing. id is any non-zero number of the caller. */
+void player_play(const char *path, uint32_t id, double start, bool paused);
+/* Track to continue with after the current one; path NULL for none. */
+void player_set_next(const char *path, uint32_t id);
+void player_set_paused(bool paused);
+void player_stop(void);
+void player_seek(double seconds);
+void player_set_volume(float linear);
+
+void player_get_status(player_status *st);
+/* Takes one error from the queue. *id is 0 if it concerns the device. */
+bool player_take_error(uint32_t *id, char *msg, size_t n);
+/* Copies the most recently heard frames (interleaved stereo); silence when
+ * nothing is playing. Returns the sample rate. */
+uint32_t player_tap(float *stereo, size_t frames);
+
+#endif

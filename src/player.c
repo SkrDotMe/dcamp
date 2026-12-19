@@ -1,0 +1,772 @@
+#include "player.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "miniaudio_config.h"
+
+#define RING_FRAMES ((uint64_t)1 << 18) /* 5.4 s at 48 kHz */
+#define RING_MASK (RING_FRAMES - 1)
+#define HISTORY_FRAMES ((uint64_t)1 << 15) /* kept behind the reader for the visualizer */
+#define CHUNK_FRAMES 4096
+#define RAMP_SECONDS 0.010f /* fades that hide clicks on pause, seek and volume */
+#define TAIL_FRAMES 256
+#define PERIOD_MS 40
+#define PERIODS 3
+#define IDLE_NS 1500000000u /* pause length after which the device is closed */
+#define MAX_SEGMENTS 16
+#define MAX_ERRORS 8
+
+/* One contiguous run of a track inside the ring buffer. */
+typedef struct {
+    uint64_t start; /* ring position of its first frame */
+    uint64_t base;  /* frame number inside the track */
+    uint32_t id;
+    uint32_t serial; /* survives seeking, differs when a track repeats */
+    char *path;
+    audio_info info;
+} segment;
+
+typedef struct {
+    uint32_t id;
+    char msg[160];
+} error_entry;
+
+/*
+ * Positions are 64-bit frame counters that only ever grow; the ring index is
+ * the counter modulo its size. The decoder thread owns `wr` and `skip`, the
+ * callback owns `rd`. Raising `skip` drops everything queued before it.
+ */
+static struct {
+    float *ring;
+
+    _Alignas(64) _Atomic uint64_t wr;
+    _Atomic uint64_t skip;
+    _Atomic float volume;
+    _Atomic bool paused;
+
+    _Alignas(64) _Atomic uint64_t rd;
+    _Atomic uint64_t block_start; /* position and time of the last callback */
+    _Atomic uint64_t block_time;
+    _Atomic bool silent; /* the pause fade has completed */
+    _Atomic bool device_lost;
+    float gain; /* callback only */
+    float ramp_step;
+
+    _Alignas(64) pthread_mutex_t mx;
+    pthread_cond_t cv;
+    pthread_t thread;
+    int event_fd;
+    bool null_output;
+
+    /* --- guarded by mx --- */
+    player_state state;
+    segment seg[MAX_SEGMENTS];
+    int nseg;
+    uint32_t serial;
+    uint32_t dev_rate;
+    uint32_t latency; /* frames between the callback and the speaker */
+    const char *backend;
+    error_entry errors[MAX_ERRORS];
+    int nerrors;
+    struct {
+        bool quit, play, stop, seek, start_paused;
+        char *path;
+        uint32_t id;
+        double pos;
+    } cmd;
+    bool starting; /* a play command is being carried out */
+    char *next_path;
+    uint32_t next_id;
+    bool next_changed;
+    double seek_target; /* reported until a seek has taken effect, else < 0 */
+
+    /* --- decoder thread only --- */
+    ma_context ctx;
+    bool ctx_ok;
+    ma_device dev;
+    bool dev_open, dev_running;
+    decoder *dec;   /* feeding the last segment */
+    decoder *ready; /* opened next track that waits for a rate change */
+    char *ready_path;
+    uint32_t ready_id;
+    uint64_t paused_since;
+} P;
+
+static void notify(void)
+{
+    uint64_t one = 1;
+    ssize_t r = write(P.event_fd, &one, sizeof one);
+    (void)r;
+}
+
+/* ------------------------------------------------------ audio callback --- */
+
+static void mix(float *restrict out, const float *restrict in, size_t n, float target)
+{
+    float g = P.gain;
+    size_t i = 0;
+    for (; i < n && g != target; i++) {
+        g = g < target ? MIN(g + P.ramp_step, target) : MAX(g - P.ramp_step, target);
+        out[i * 2] += in[i * 2] * g;
+        out[i * 2 + 1] += in[i * 2 + 1] * g;
+    }
+    P.gain = g;
+    if (g == 0) return;
+    for (size_t k = i * 2; k < n * 2; k++) out[k] += in[k] * g;
+}
+
+static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 frames)
+{
+    (void)dev;
+    (void)input;
+    float *out = output;
+    memset(out, 0, sizeof(float) * 2 * frames);
+
+    uint64_t rd = atomic_load_explicit(&P.rd, memory_order_relaxed);
+    uint64_t skip = atomic_load_explicit(&P.skip, memory_order_acquire);
+    uint64_t wr = atomic_load_explicit(&P.wr, memory_order_acquire);
+    bool paused = atomic_load_explicit(&P.paused, memory_order_relaxed);
+
+    if (skip > rd) {
+        /* Fade out what was playing underneath the fade-in of the new audio. */
+        uint64_t n = MIN(MIN(skip - rd, (uint64_t)frames), (uint64_t)TAIL_FRAMES);
+        for (uint64_t i = 0; P.gain > 0 && i < n; i++) {
+            float g = P.gain * (1.0f - (float)i / (float)n);
+            const float *s = P.ring + ((rd + i) & RING_MASK) * 2;
+            out[i * 2] = s[0] * g;
+            out[i * 2 + 1] = s[1] * g;
+        }
+        rd = skip;
+        P.gain = 0;
+    }
+
+    float target = paused ? 0.0f : atomic_load_explicit(&P.volume, memory_order_relaxed);
+    uint64_t n = MIN(wr - rd, (uint64_t)frames);
+    if (paused) {
+        /* Consume only as much as the fade-out needs. */
+        uint64_t fade = (uint64_t)(P.gain / P.ramp_step) + (P.gain > 0);
+        n = MIN(n, fade);
+    }
+    atomic_store_explicit(&P.block_start, rd, memory_order_relaxed);
+    atomic_store_explicit(&P.block_time, now_ns(), memory_order_relaxed);
+
+    uint64_t at = rd & RING_MASK, first = MIN(n, RING_FRAMES - at);
+    mix(out, P.ring + at * 2, first, target);
+    if (n > first) mix(out + first * 2, P.ring, n - first, target);
+    if (paused && n < frames) P.gain = 0;
+    atomic_store_explicit(&P.silent, paused && P.gain == 0, memory_order_relaxed);
+    atomic_store_explicit(&P.rd, rd + n, memory_order_release);
+}
+
+static void on_notification(const ma_device_notification *n)
+{
+    if (n->type == ma_device_notification_type_stopped) atomic_store(&P.device_lost, true);
+}
+
+/* ------------------------------------------------------ decoder thread --- */
+
+static void push_error(uint32_t id, const char *fmt, const char *arg)
+{
+    pthread_mutex_lock(&P.mx);
+    if (P.nerrors == MAX_ERRORS) {
+        memmove(P.errors, P.errors + 1, sizeof P.errors[0] * (MAX_ERRORS - 1));
+        P.nerrors--;
+    }
+    error_entry *e = &P.errors[P.nerrors++];
+    e->id = id;
+    snprintf(e->msg, sizeof e->msg, fmt, arg);
+    pthread_mutex_unlock(&P.mx);
+    notify();
+}
+
+static bool open_context(void)
+{
+    if (P.ctx_ok) return true;
+    static const ma_backend real[] = {ma_backend_pulseaudio, ma_backend_alsa, ma_backend_jack};
+    static const ma_backend null_backend[] = {ma_backend_null};
+    ma_context_config cfg = ma_context_config_init();
+    cfg.pulse.pApplicationName = APP_NAME;
+    cfg.jack.pClientName = APP_NAME;
+    ma_result r = P.null_output ? ma_context_init(null_backend, 1, &cfg, &P.ctx)
+                                : ma_context_init(real, LEN(real), &cfg, &P.ctx);
+    P.ctx_ok = r == MA_SUCCESS;
+    return P.ctx_ok;
+}
+
+static void close_device(void)
+{
+    if (!P.dev_open) return;
+    ma_device_uninit(&P.dev);
+    P.dev_open = P.dev_running = false;
+    atomic_store(&P.device_lost, false);
+}
+
+static bool open_device(uint32_t rate)
+{
+    if (P.dev_open && P.dev_rate == rate) return true;
+    close_device();
+    if (!open_context()) {
+        push_error(0, "%s", "no audio output found (PulseAudio/PipeWire, ALSA or JACK)");
+        return false;
+    }
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_f32;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = rate;
+    cfg.periodSizeInMilliseconds = PERIOD_MS;
+    cfg.periods = PERIODS;
+    cfg.noPreSilencedOutputBuffer = MA_TRUE;
+    cfg.dataCallback = on_data;
+    cfg.notificationCallback = on_notification;
+    cfg.pulse.pStreamNamePlayback = "Music";
+    ma_result r = ma_device_init(&P.ctx, &cfg, &P.dev);
+    if (r != MA_SUCCESS) {
+        push_error(0, "cannot open the audio device: %s", ma_result_description(r));
+        return false;
+    }
+    P.dev_open = true;
+    P.ramp_step = 1.0f / (RAMP_SECONDS * (float)rate);
+    P.gain = 0;
+    uint32_t inner = P.dev.playback.internalSampleRate ? P.dev.playback.internalSampleRate : rate;
+    uint64_t lat = (uint64_t)P.dev.playback.internalPeriodSizeInFrames * rate / inner *
+                   (P.dev.playback.internalPeriods > 1 ? P.dev.playback.internalPeriods - 1 : 1);
+    pthread_mutex_lock(&P.mx);
+    P.dev_rate = rate;
+    P.latency = (uint32_t)MIN(lat, (uint64_t)rate / 2);
+    P.backend = ma_get_backend_name(P.ctx.backend);
+    pthread_mutex_unlock(&P.mx);
+    return true;
+}
+
+static void stop_device(void)
+{
+    if (!P.dev_running) return;
+    ma_device_stop(&P.dev);
+    P.dev_running = false;
+    atomic_store(&P.device_lost, false);
+}
+
+static void start_device(void)
+{
+    if (P.dev_running || !open_device(P.dev_rate)) return;
+    atomic_store(&P.device_lost, false);
+    ma_result r = ma_device_start(&P.dev);
+    if (r == MA_SUCCESS) P.dev_running = true;
+    else push_error(0, "cannot start the audio device: %s", ma_result_description(r));
+}
+
+static void clear_segments_locked(void)
+{
+    for (int i = 0; i < P.nseg; i++) free(P.seg[i].path);
+    P.nseg = 0;
+}
+
+/* Discards all queued audio. Call with mx held so that readers never see
+ * segments that do not match the buffer. */
+static void flush_locked(void)
+{
+    uint64_t wr = atomic_load_explicit(&P.wr, memory_order_relaxed);
+    if (!P.dev_running) atomic_store(&P.rd, wr);
+    atomic_store_explicit(&P.skip, wr, memory_order_release);
+    clear_segments_locked();
+}
+
+static void push_segment_locked(const char *path, uint32_t id, uint64_t base, const audio_info *info,
+                                uint32_t serial)
+{
+    P.seg[P.nseg++] = (segment){
+        .start = atomic_load_explicit(&P.wr, memory_order_relaxed),
+        .base = base,
+        .id = id,
+        .serial = serial,
+        .path = xstrdup(path),
+        .info = *info,
+    };
+}
+
+static void drop_ready(void)
+{
+    decoder_close(P.ready);
+    free(P.ready_path);
+    P.ready = NULL;
+    P.ready_path = NULL;
+}
+
+static void halt(void)
+{
+    decoder_close(P.dec);
+    P.dec = NULL;
+    drop_ready();
+    pthread_mutex_lock(&P.mx);
+    flush_locked();
+    P.state = PLAYER_STOPPED;
+    P.starting = false;
+    P.seek_target = -1;
+    pthread_mutex_unlock(&P.mx);
+    stop_device();
+    notify();
+}
+
+/* Starts `path` at once, replacing whatever was queued. */
+static bool begin(const char *path, uint32_t id, double pos, bool paused)
+{
+    const char *err;
+    decoder *d = decoder_open(path, &err);
+    if (!d) {
+        push_error(id, "%s", err); /* before halt(), so that nobody sees an unexplained stop */
+        halt();
+        return false;
+    }
+    const audio_info *info = decoder_info(d);
+    uint64_t frame = pos > 0 ? (uint64_t)(pos * info->rate) : 0;
+    if (frame && !decoder_seek(d, frame)) {
+        /* Not seekable: fall back to the beginning with a fresh decoder. */
+        decoder_close(d);
+        frame = 0;
+        if (!(d = decoder_open(path, &err))) {
+            push_error(id, "%s", err);
+            halt();
+            return false;
+        }
+        info = decoder_info(d);
+    }
+    decoder_close(P.dec);
+    P.dec = NULL;
+    drop_ready();
+    if (!open_device(info->rate)) {
+        decoder_close(d);
+        halt();
+        return false;
+    }
+    P.dec = d;
+    pthread_mutex_lock(&P.mx);
+    flush_locked();
+    atomic_store(&P.paused, paused); /* after the flush, or old audio leaks out */
+    push_segment_locked(path, id, frame, info, ++P.serial);
+    P.state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
+    P.starting = false;
+    P.seek_target = -1;
+    pthread_mutex_unlock(&P.mx);
+    P.paused_since = now_ns();
+    notify();
+    return true;
+}
+
+/* The position that is audible right now, as a ring counter. */
+static uint64_t playhead_locked(void)
+{
+    uint64_t rd = atomic_load_explicit(&P.rd, memory_order_acquire);
+    uint64_t start = atomic_load_explicit(&P.block_start, memory_order_relaxed);
+    uint64_t time = atomic_load_explicit(&P.block_time, memory_order_relaxed);
+    uint64_t skip = atomic_load_explicit(&P.skip, memory_order_relaxed);
+    uint64_t now = now_ns(), pos = rd;
+    if (start <= rd && now > time) {
+        /* Callbacks come in bursts; interpolate for smooth motion. */
+        uint64_t run = (uint64_t)((double)MIN(now - time, (uint64_t)1000000000) * 1e-9 * P.dev_rate);
+        pos = MIN(start + run, rd);
+    }
+    pos = pos > P.latency ? pos - P.latency : 0;
+    return MAX(pos, skip);
+}
+
+static int segment_at_locked(uint64_t pos)
+{
+    int i = P.nseg - 1;
+    while (i > 0 && P.seg[i].start > pos) i--;
+    return i;
+}
+
+static void do_seek(double pos)
+{
+    pthread_mutex_lock(&P.mx);
+    int i = segment_at_locked(playhead_locked());
+    if (i < 0) {
+        P.seek_target = -1;
+        pthread_mutex_unlock(&P.mx);
+        return;
+    }
+    segment s = P.seg[i];
+    s.path = xstrdup(s.path);
+    bool last = i == P.nseg - 1;
+    /* Tracks that were queued ahead go back to the "next" slot. */
+    if (!P.next_path && (!last || P.ready)) {
+        const char *path = !last ? P.seg[i + 1].path : P.ready_path;
+        P.next_id = !last ? P.seg[i + 1].id : P.ready_id;
+        P.next_path = xstrdup(path);
+    }
+    pthread_mutex_unlock(&P.mx);
+
+    drop_ready();
+    uint64_t frame = pos > 0 ? (uint64_t)(pos * s.info.rate) : 0;
+    if (s.info.frames && frame >= s.info.frames) frame = s.info.frames - 1;
+    if (last && P.dec && decoder_seek(P.dec, frame)) {
+        pthread_mutex_lock(&P.mx);
+        flush_locked();
+        push_segment_locked(s.path, s.id, frame, &s.info, s.serial);
+        P.seek_target = -1;
+        pthread_mutex_unlock(&P.mx);
+        notify();
+    } else {
+        begin(s.path, s.id, pos, atomic_load(&P.paused));
+    }
+    free(s.path);
+}
+
+/* Makes the opened next track the one being decoded. */
+static void attach_ready(void)
+{
+    P.dec = P.ready;
+    P.ready = NULL;
+    pthread_mutex_lock(&P.mx);
+    push_segment_locked(P.ready_path, P.ready_id, 0, decoder_info(P.dec), ++P.serial);
+    pthread_mutex_unlock(&P.mx);
+    free(P.ready_path);
+    P.ready_path = NULL;
+    notify();
+}
+
+/* Forgets segments that have been played completely. */
+static void trim_segments(void)
+{
+    pthread_mutex_lock(&P.mx);
+    int i = P.nseg ? segment_at_locked(playhead_locked()) : 0;
+    if (i > 0) {
+        for (int k = 0; k < i; k++) free(P.seg[k].path);
+        memmove(P.seg, P.seg + i, sizeof P.seg[0] * (size_t)(P.nseg - i));
+        P.nseg -= i;
+    }
+    pthread_mutex_unlock(&P.mx);
+}
+
+/* The user picked another successor: take back what was queued of the old one,
+ * unless it is about to be heard. */
+static void cancel_queued_next(void)
+{
+    drop_ready();
+    pthread_mutex_lock(&P.mx);
+    const segment *last = &P.seg[P.nseg - 1];
+    uint64_t rd = atomic_load_explicit(&P.rd, memory_order_acquire);
+    /* Rewinding the writer is only safe well ahead of the reader. */
+    if (P.nseg > 1 && segment_at_locked(playhead_locked()) < P.nseg - 1 && last->start > rd + P.dev_rate / 2) {
+        atomic_store_explicit(&P.wr, last->start, memory_order_release);
+        free(last->path);
+        P.nseg--;
+        decoder_close(P.dec);
+        P.dec = NULL;
+    }
+    pthread_mutex_unlock(&P.mx);
+}
+
+/* Performs one unit of work. Returns how long the thread may sleep in ms,
+ * 0 to be called again at once or -1 to wait for a command. */
+static int64_t work(void)
+{
+    pthread_mutex_lock(&P.mx);
+    player_state state = P.state;
+    bool changed = P.next_changed;
+    P.next_changed = false;
+    pthread_mutex_unlock(&P.mx);
+    if (state == PLAYER_STOPPED) return -1;
+    if (changed) cancel_queued_next();
+
+    if (atomic_load(&P.device_lost) && P.dev_running) {
+        /* Unplugged or the sound server restarted: reopen at the same spot. */
+        uint32_t rate = P.dev_rate;
+        close_device();
+        if (P.ctx_ok) ma_context_uninit(&P.ctx);
+        P.ctx_ok = false;
+        atomic_store(&P.device_lost, false);
+        struct timespec ts = {0, 300000000};
+        nanosleep(&ts, NULL);
+        if (!open_device(rate)) {
+            halt();
+            return -1;
+        }
+    }
+
+    uint64_t wr = atomic_load_explicit(&P.wr, memory_order_relaxed);
+    uint64_t rd = atomic_load_explicit(&P.rd, memory_order_acquire);
+    uint64_t skip = atomic_load_explicit(&P.skip, memory_order_relaxed);
+    uint64_t limit = RING_FRAMES - HISTORY_FRAMES;
+    uint64_t occupied = wr - rd;           /* not yet reusable */
+    uint64_t queued = wr - MAX(rd, skip);  /* will still be heard */
+
+    if (!P.dec) {
+        trim_segments();
+        if (!P.ready && P.nseg < MAX_SEGMENTS) {
+            pthread_mutex_lock(&P.mx);
+            P.ready_path = P.next_path;
+            P.ready_id = P.next_id;
+            P.next_path = NULL;
+            pthread_mutex_unlock(&P.mx);
+            if (P.ready_path) {
+                const char *err;
+                P.ready = decoder_open(P.ready_path, &err);
+                if (!P.ready) {
+                    push_error(P.ready_id, "%s", err);
+                    free(P.ready_path);
+                    P.ready_path = NULL;
+                }
+            }
+        }
+        if (P.ready && decoder_info(P.ready)->rate == P.dev_rate) {
+            attach_ready();
+            return 0;
+        }
+        if (!queued) {
+            if (P.ready) {
+                /* Let the tail leave the device before changing its rate. */
+                struct timespec ts = {0, (long)((double)P.latency / P.dev_rate * 1e9)};
+                nanosleep(&ts, NULL);
+                if (!open_device(decoder_info(P.ready)->rate)) {
+                    halt();
+                    return -1;
+                }
+                attach_ready();
+                return 0;
+            }
+            halt();
+            return -1;
+        }
+    } else if (occupied + CHUNK_FRAMES <= limit) {
+        uint64_t at = wr & RING_MASK;
+        size_t n = (size_t)MIN((uint64_t)CHUNK_FRAMES, RING_FRAMES - at);
+        size_t got = decoder_read(P.dec, P.ring + at * 2, n);
+        if (got) {
+            atomic_store_explicit(&P.wr, wr + got, memory_order_release);
+        } else {
+            decoder_close(P.dec);
+            P.dec = NULL;
+        }
+        if (state == PLAYER_PLAYING) start_device();
+        return 0;
+    }
+
+    if (state == PLAYER_PLAYING) {
+        start_device();
+        if (!P.dev_running) {
+            halt();
+            return -1;
+        }
+        if (P.dec && skip > rd) return 10; /* the reader is about to jump */
+        uint64_t keep = P.dec ? limit / 2 : 0;
+        return (int64_t)((queued > keep ? queued - keep : 0) * 1000 / P.dev_rate) + 10;
+    }
+    if (!P.dev_running) return -1;
+    if (atomic_load(&P.silent) && now_ns() - P.paused_since > IDLE_NS) {
+        /* Closing it lets the sound card sleep. Merely stopping the stream is
+         * not enough: some PulseAudio servers stall when a stream that was
+         * corked for long is resumed. */
+        close_device();
+        return -1;
+    }
+    return 200;
+}
+
+static void *decoder_main(void *arg)
+{
+    (void)arg;
+    int64_t wait_ms = -1;
+    pthread_mutex_lock(&P.mx);
+    for (;;) {
+        bool pending = P.cmd.quit || P.cmd.play || P.cmd.stop || P.cmd.seek;
+        if (!pending && wait_ms) {
+            if (wait_ms < 0) {
+                pthread_cond_wait(&P.cv, &P.mx);
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_sec += wait_ms / 1000;
+                ts.tv_nsec += wait_ms % 1000 * 1000000;
+                if (ts.tv_nsec >= 1000000000) ts.tv_sec++, ts.tv_nsec -= 1000000000;
+                pthread_cond_timedwait(&P.cv, &P.mx, &ts);
+            }
+        }
+        if (P.cmd.quit) break;
+        __typeof__(P.cmd) c = P.cmd;
+        P.cmd.play = P.cmd.stop = P.cmd.seek = false;
+        P.cmd.path = NULL;
+        P.starting = c.play;
+        pthread_mutex_unlock(&P.mx);
+
+        if (c.stop) halt();
+        if (c.play) begin(c.path, c.id, c.pos, c.start_paused);
+        else if (c.seek) do_seek(c.pos);
+        free(c.path);
+        wait_ms = work();
+
+        pthread_mutex_lock(&P.mx);
+    }
+    pthread_mutex_unlock(&P.mx);
+    halt();
+    close_device();
+    if (P.ctx_ok) ma_context_uninit(&P.ctx);
+    return NULL;
+}
+
+/* ----------------------------------------------------------- interface --- */
+
+bool player_init(bool null_output)
+{
+    P.null_output = null_output;
+    P.seek_target = -1;
+    atomic_store(&P.volume, 1.0f);
+    P.ring = xcalloc(RING_FRAMES, sizeof(float) * 2);
+    P.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    pthread_mutex_init(&P.mx, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&P.cv, &attr);
+    pthread_condattr_destroy(&attr);
+    return P.event_fd >= 0 && pthread_create(&P.thread, NULL, decoder_main, NULL) == 0;
+}
+
+void player_shutdown(void)
+{
+    pthread_mutex_lock(&P.mx);
+    P.cmd.quit = true;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+    pthread_join(P.thread, NULL);
+    free(P.cmd.path);
+    free(P.next_path);
+    free(P.ring);
+    close(P.event_fd);
+}
+
+int player_event_fd(void) { return P.event_fd; }
+
+void player_play(const char *path, uint32_t id, double start, bool paused)
+{
+    pthread_mutex_lock(&P.mx);
+    free(P.cmd.path);
+    P.cmd.path = xstrdup(path);
+    P.cmd.id = id;
+    P.cmd.pos = start;
+    P.cmd.start_paused = paused;
+    P.cmd.play = true;
+    P.cmd.stop = P.cmd.seek = false;
+    P.seek_target = -1;
+    free(P.next_path); /* the caller announces the new successor */
+    P.next_path = NULL;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_set_next(const char *path, uint32_t id)
+{
+    pthread_mutex_lock(&P.mx);
+    free(P.next_path);
+    P.next_path = path ? xstrdup(path) : NULL;
+    P.next_id = id;
+    P.next_changed = true;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_set_paused(bool paused)
+{
+    pthread_mutex_lock(&P.mx);
+    if (P.cmd.play) {
+        P.cmd.start_paused = paused;
+    } else if (P.state != PLAYER_STOPPED) {
+        atomic_store(&P.paused, paused);
+        P.state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
+        P.paused_since = now_ns();
+        pthread_cond_signal(&P.cv);
+    }
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_stop(void)
+{
+    pthread_mutex_lock(&P.mx);
+    P.cmd.stop = true;
+    P.cmd.play = P.cmd.seek = false;
+    free(P.cmd.path);
+    P.cmd.path = NULL;
+    free(P.next_path);
+    P.next_path = NULL;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_seek(double seconds)
+{
+    pthread_mutex_lock(&P.mx);
+    if (P.cmd.play) {
+        P.cmd.pos = MAX(seconds, 0);
+    } else if (P.state != PLAYER_STOPPED) {
+        P.cmd.seek = true;
+        P.cmd.pos = P.seek_target = MAX(seconds, 0);
+        pthread_cond_signal(&P.cv);
+    }
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_set_volume(float linear) { atomic_store(&P.volume, CLAMP(linear, 0.0f, 1.0f)); }
+
+void player_get_status(player_status *st)
+{
+    *st = (player_status){0};
+    pthread_mutex_lock(&P.mx);
+    st->state = P.state;
+    st->backend = P.backend;
+    st->busy = P.cmd.play || P.starting;
+    if (P.state != PLAYER_STOPPED && P.nseg) {
+        uint64_t pos = playhead_locked();
+        const segment *s = &P.seg[segment_at_locked(pos)];
+        st->id = s->id;
+        st->serial = s->serial;
+        st->info = s->info;
+        st->position = (double)(s->base + (pos > s->start ? pos - s->start : 0)) / s->info.rate;
+        if (s->info.frames) {
+            st->duration = (double)s->info.frames / s->info.rate;
+            st->position = MIN(st->position, st->duration);
+        }
+        if (P.seek_target >= 0) st->position = P.seek_target;
+    }
+    pthread_mutex_unlock(&P.mx);
+}
+
+bool player_take_error(uint32_t *id, char *msg, size_t n)
+{
+    pthread_mutex_lock(&P.mx);
+    bool any = P.nerrors > 0;
+    if (any) {
+        *id = P.errors[0].id;
+        snprintf(msg, n, "%s", P.errors[0].msg);
+        memmove(P.errors, P.errors + 1, sizeof P.errors[0] * (size_t)--P.nerrors);
+    }
+    pthread_mutex_unlock(&P.mx);
+    return any;
+}
+
+uint32_t player_tap(float *out, size_t frames)
+{
+    pthread_mutex_lock(&P.mx);
+    uint32_t rate = P.dev_rate ? P.dev_rate : 48000;
+    uint64_t end = 0, floor = 0;
+    if (P.state == PLAYER_PLAYING && P.nseg) {
+        end = playhead_locked();
+        floor = P.seg[0].start; /* nothing before it belongs to this audio */
+    }
+    pthread_mutex_unlock(&P.mx);
+
+    uint64_t have = MIN(end - MIN(floor, end), (uint64_t)frames);
+    memset(out, 0, sizeof(float) * 2 * (frames - have));
+    out += (frames - have) * 2;
+    uint64_t at = (end - have) & RING_MASK, first = MIN(have, RING_FRAMES - at);
+    memcpy(out, P.ring + at * 2, sizeof(float) * 2 * first);
+    memcpy(out + first * 2, P.ring, sizeof(float) * 2 * (have - first));
+    return rate;
+}

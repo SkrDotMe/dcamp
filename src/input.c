@@ -1,0 +1,912 @@
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "app.h"
+
+const help_line help_lines[] = {
+    {NULL, "Playback"},
+    {"Space", "play or pause"},
+    {"n  p", "next / previous track"},
+    {"[  ]", "back / forward 5 seconds (in the queue also Left, Right)"},
+    {"{  }", "back / forward 1 minute"},
+    {"+  -  m", "volume up / down, mute"},
+    {"s  r  0", "shuffle, repeat (off, all, one), stop"},
+    {NULL, "View"},
+    {"1 2 3 4  Tab", "files, playlists, queue, visualizer; switch panel"},
+    {"v  V", "next / previous visualizer style"},
+    {"f  b", "full screen visualizer, show or hide its panel"},
+    {"t", "choose a theme with live preview"},
+    {"/  Esc", "filter the list, clear the filter and marks"},
+    {"Up Down j k", "move; PgUp, PgDn, Home/g and End/G jump"},
+    {"?  q  Ctrl-L", "help, quit, redraw"},
+    {NULL, "Files"},
+    {"Enter", "open a folder, play a file or playlist now"},
+    {"Left Right h l", "parent folder, open folder (also Backspace)"},
+    {"a  i", "add to the queue, add as the next track"},
+    {"A", "play this folder from the cursor on, replacing the queue"},
+    {"P", "add to a playlist"},
+    {"o  ~  .", "open a path, go home, show hidden files"},
+    {NULL, "Queue and open playlist"},
+    {"Enter", "play the track"},
+    {"x  Ctrl-A", "mark one, mark all; commands act on all marked tracks"},
+    {"d  Del", "remove"},
+    {"J K  Shift+arrows", "move down / up"},
+    {"S", "sort, shuffle order, reverse, remove duplicates"},
+    {"u  U", "undo, redo"},
+    {"w  P", "save the queue as a playlist, add to a playlist"},
+    {"i  c  C", "play next, find the current track, clear the list"},
+    {NULL, "Playlists"},
+    {"Enter  a", "play (replaces the queue), add to the queue"},
+    {"Right", "open for editing; changes are saved at once"},
+    {"N  R  d", "new, rename, delete"},
+    {NULL, "Mouse"},
+    {"click, wheel", "select, scroll, seek on the bar, set the volume"},
+    {"double click", "same as Enter"},
+};
+const int help_count = LEN(help_lines);
+
+/* ------------------------------------------------------------- dialogs --- */
+
+static void open_menu(const char *title, void (*on_select)(int))
+{
+    strlist_free(&A.menu.items);
+    A.menu = (menu){.on_select = on_select};
+    snprintf(A.menu.title, sizeof A.menu.title, "%s", title);
+    A.modal = MODAL_MENU;
+}
+
+static void menu_add(const char *text) { strlist_push(&A.menu.items, xstrdup(text)); }
+
+static void open_prompt(const char *label, const char *text, void (*on_accept)(const char *))
+{
+    A.prompt = (prompt){.on_accept = on_accept};
+    snprintf(A.prompt.label, sizeof A.prompt.label, "%s", label);
+    snprintf(A.prompt.text, sizeof A.prompt.text, "%s", text);
+    A.prompt.cur = (int)strlen(A.prompt.text);
+    A.modal = MODAL_PROMPT;
+}
+
+static void menu_move(int to)
+{
+    menu *m = &A.menu;
+    int n = (int)m->items.n;
+    to = CLAMP(to, 0, n - 1);
+    if (to == m->cur) return;
+    m->cur = to;
+    if (m->on_move) m->on_move(to);
+}
+
+static void menu_accept(void)
+{
+    int i = A.menu.cur;
+    A.modal = MODAL_NONE;
+    if (A.menu.on_select) A.menu.on_select(i); /* may open another dialog */
+}
+
+static void menu_cancel(void)
+{
+    A.modal = MODAL_NONE;
+    if (A.menu.on_cancel) A.menu.on_cancel();
+}
+
+static void menu_key(const event *ev)
+{
+    int page = MAX(A.hit.menu.h - 1, 1), n = (int)A.menu.items.n, cur = A.menu.cur;
+    switch (ev->key) {
+    case KEY_UP: case 'k': menu_move(cur ? cur - 1 : n - 1); break;
+    case KEY_DOWN: case 'j': menu_move(cur + 1 < n ? cur + 1 : 0); break;
+    case KEY_PGUP: menu_move(cur - page); break;
+    case KEY_PGDN: menu_move(cur + page); break;
+    case KEY_HOME: case 'g': menu_move(0); break;
+    case KEY_END: case 'G': menu_move(n - 1); break;
+    case KEY_ENTER: case KEY_RIGHT: case 'l': menu_accept(); break;
+    case KEY_ESC: case KEY_LEFT: case 'q': case 'h': case CTRL('c'): menu_cancel(); break;
+    default: break;
+    }
+}
+
+/* Extends a path prompt by the longest common completion. */
+static void complete_path(prompt *p)
+{
+    const char *slash = strrchr(p->text, '/');
+    size_t head = slash ? (size_t)(slash - p->text) + 1 : 0;
+    char *dir_text = xstrndup(p->text, head), *dir = path_normalize(*dir_text ? dir_text : ".", A.dir);
+    const char *part = p->text + head;
+    size_t plen = strlen(part);
+    char best[512] = "";
+    int hits = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        const char *n = e->d_name;
+        if (strncmp(n, part, plen) || (n[0] == '.' && part[0] != '.')) continue;
+        if (!hits++) {
+            snprintf(best, sizeof best, "%s", n);
+        } else {
+            size_t k = 0;
+            while (best[k] && best[k] == n[k]) k++;
+            while (k && ((unsigned char)best[k] & 0xc0) == 0x80) k--; /* whole characters */
+            best[k] = 0;
+        }
+    }
+    if (d) closedir(d);
+    if (hits && strlen(best) >= plen && head + strlen(best) + 2 < sizeof p->text) {
+        char *full = path_join(dir, best);
+        bool is_dir = hits == 1 && path_is_dir(full);
+        free(full);
+        memcpy(p->text + head, best, strlen(best) + 1);
+        if (is_dir) strcat(p->text, "/");
+        p->cur = (int)strlen(p->text);
+    }
+    free(dir);
+    free(dir_text);
+}
+
+static void prompt_insert(const char *s)
+{
+    prompt *p = &A.prompt;
+    char clean[sizeof p->text];
+    size_t n = 0;
+    for (; *s && n + 1 < sizeof clean; s++)
+        if ((unsigned char)*s >= 0x20 && *s != 0x7f) clean[n++] = *s;
+    size_t len = strlen(p->text);
+    if (!n || len + n + 1 > sizeof p->text) return;
+    memmove(p->text + p->cur + n, p->text + p->cur, len - (size_t)p->cur + 1);
+    memcpy(p->text + p->cur, clean, n);
+    p->cur += (int)n;
+}
+
+static int char_left(const char *s, int i)
+{
+    if (i > 0) i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xc0) == 0x80) i--;
+    return i;
+}
+
+static int char_right(const char *s, int i)
+{
+    if (s[i]) i++;
+    while (((unsigned char)s[i] & 0xc0) == 0x80) i++;
+    return i;
+}
+
+static void prompt_cut(int from, int to)
+{
+    prompt *p = &A.prompt;
+    memmove(p->text + from, p->text + to, strlen(p->text + to) + 1);
+    p->cur = from;
+}
+
+static void prompt_key(const event *ev)
+{
+    prompt *p = &A.prompt;
+    int cur = p->cur;
+    switch (ev->key) {
+    case KEY_ENTER: {
+        char text[sizeof p->text];
+        memcpy(text, p->text, sizeof text);
+        A.modal = MODAL_NONE;
+        if (p->on_accept) p->on_accept(text); /* may open another dialog */
+        return;
+    }
+    case KEY_ESC:
+    case CTRL('c'):
+        A.modal = MODAL_NONE;
+        if (p->on_cancel) p->on_cancel();
+        return;
+    case KEY_LEFT: p->cur = char_left(p->text, cur); break;
+    case KEY_RIGHT: p->cur = char_right(p->text, cur); break;
+    case KEY_HOME: case CTRL('a'): p->cur = 0; break;
+    case KEY_END: case CTRL('e'): p->cur = (int)strlen(p->text); break;
+    case KEY_BACKSPACE: prompt_cut(char_left(p->text, cur), cur); break;
+    case KEY_DELETE: prompt_cut(cur, char_right(p->text, cur)); break;
+    case CTRL('u'): prompt_cut(0, cur); break;
+    case CTRL('w'): {
+        int i = cur;
+        while (i > 0 && (p->text[i - 1] == ' ' || p->text[i - 1] == '/')) i--;
+        while (i > 0 && p->text[i - 1] != ' ' && p->text[i - 1] != '/') i--;
+        prompt_cut(i, cur);
+        break;
+    }
+    case KEY_TAB:
+        if (p->paths) complete_path(p);
+        break;
+    default:
+        if (ev->key >= 0x20 && ev->key < 0x110000 && !(ev->mods & (MOD_ALT | MOD_CTRL))) {
+            char s[5] = {0};
+            utf8_put(s, ev->key);
+            prompt_insert(s);
+        }
+        break;
+    }
+    if (p->on_change) p->on_change(p->text);
+}
+
+/* ----------------------------------------------------- dialog contents --- */
+
+static void theme_preview(int i) { theme_select(i); }
+static void theme_revert(void) { theme_select(A.menu.saved); }
+
+static void open_theme_menu(void)
+{
+    open_menu("Theme", theme_preview);
+    for (int i = 0; i < theme_count(); i++) menu_add(theme_get(i)->name);
+    A.menu.on_move = theme_preview;
+    A.menu.on_cancel = theme_revert;
+    A.menu.cur = A.menu.saved = theme_current();
+}
+
+static void sort_selected(int i)
+{
+    tracklist *l = app_tracks();
+    if (!l || !l->n) return;
+    int cur = tl_index(l, A.current);
+    app_edit_begin(l);
+    if (i <= SORT_REVERSE) {
+        tl_sort(l, (sort_mode)i);
+        toast("Sorted, press u to undo");
+    } else {
+        int n = i == SORT_REVERSE + 1 ? tl_remove_duplicates(l) : tl_remove_missing(l);
+        if (l == &A.queue && cur >= 0 && tl_index(l, A.current) < 0) A.gone_at = MIN(cur, l->n);
+        toast("Removed %d track%s", n, n == 1 ? "" : "s");
+    }
+    app_edit_end(l);
+}
+
+static void open_sort_menu(void)
+{
+    open_menu("Sort", sort_selected);
+    static const char *const items[] = {"Title",        "Artist, album, track", "Album, track",      "File path",           "Duration",
+                                        "Random order", "Reverse order",        "Remove duplicates", "Remove missing files"};
+    for (size_t i = 0; i < LEN(items); i++) menu_add(items[i]);
+}
+
+static bool valid_name(const char *name)
+{
+    if (!*name || *name == '.' || strchr(name, '/') || strlen(name) > 200) {
+        toast_error("Not a valid playlist name");
+        return false;
+    }
+    return true;
+}
+
+static void pending_to(const char *path)
+{
+    if (A.pending.n) app_append_to_playlist(path, &A.pending);
+    if (A.pending_dirs.n) {
+        app_dirs_to_playlist(path, A.pending_dirs);
+        A.pending_dirs = (strlist){0};
+    }
+    tl_clear(&A.pending);
+}
+
+static void new_list_for_pending(const char *name)
+{
+    if (!valid_name(name)) return;
+    char *path = app_list_path(name);
+    pending_to(path);
+    free(path);
+}
+
+static void target_chosen(int i)
+{
+    if (i == 0) {
+        open_prompt("New playlist:", "", new_list_for_pending);
+        return;
+    }
+    char *path = app_list_path(A.menu.items.v[i]);
+    pending_to(path);
+    free(path);
+}
+
+static void save_queue_as(const char *path)
+{
+    mkdir_p(A.list_dir);
+    if (!playlist_save(&A.queue, path)) {
+        toast_error("Cannot save %s", path);
+        return;
+    }
+    toast("Saved %d tracks to %s", A.queue.n, path_base(path));
+    if (A.edit_path && !strcmp(A.edit_path, path)) app_edit_playlist(path);
+    app_reload_lists(path_base(path));
+}
+
+static char overwrite_path[4096];
+
+static void overwrite_answer(int i)
+{
+    if (i == 1) save_queue_as(overwrite_path);
+}
+
+static void save_queue_named(const char *name)
+{
+    if (!valid_name(name)) return;
+    char *path = app_list_path(name);
+    if (access(path, F_OK) == 0) {
+        snprintf(overwrite_path, sizeof overwrite_path, "%s", path);
+        open_menu("This playlist exists", overwrite_answer);
+        menu_add("Keep it");
+        menu_add("Overwrite it with the queue");
+    } else {
+        save_queue_as(path);
+    }
+    free(path);
+}
+
+static char *cursor_list(void)
+{
+    int i = view_index(&A.lists_view);
+    return i >= 0 ? path_join(A.list_dir, A.lists.v[i].name) : NULL;
+}
+
+static void create_list(const char *name)
+{
+    if (!valid_name(name)) return;
+    char *path = app_list_path(name);
+    tracklist none = {0};
+    mkdir_p(A.list_dir);
+    if (access(path, F_OK) == 0) toast_error("%s already exists", path_base(path));
+    else if (!playlist_save(&none, path)) toast_error("Cannot save %s", path);
+    app_reload_lists(path_base(path));
+    free(path);
+}
+
+static void rename_list(const char *name)
+{
+    char *from = cursor_list();
+    if (!from || !valid_name(name)) {
+        free(from);
+        return;
+    }
+    char *to = app_list_path(name);
+    if (strcmp(from, to)) {
+        if (access(to, F_OK) == 0) toast_error("%s already exists", path_base(to));
+        else if (rename(from, to)) toast_error("Cannot rename %s", path_base(from));
+        app_reload_lists(path_base(to));
+    }
+    free(to);
+    free(from);
+}
+
+static void delete_answer(int i)
+{
+    char *path = cursor_list();
+    if (i == 1 && path) {
+        if (unlink(path)) toast_error("Cannot delete %s", path_base(path));
+        else toast("Deleted %s", path_base(path));
+        app_reload_lists(NULL);
+    }
+    free(path);
+}
+
+static void filter_changed(const char *text)
+{
+    view *v = app_view();
+    snprintf(v->filter, sizeof v->filter, "%s", text);
+    v->stale = true;
+    app_sync_views();
+}
+
+static void filter_cancelled(void) { filter_changed(""); }
+
+static void open_path_accepted(const char *text)
+{
+    if (*text) app_open_path(text);
+}
+
+/* ------------------------------------------------------------- actions --- */
+
+static void set_vis(int step)
+{
+    A.vis = (vis_mode)((A.vis + VIS_COUNT + step) % VIS_COUNT);
+    if (!A.vis_full && !A.vis_strip) A.vis_strip = true;
+    toast("Visualizer: %s", vis_name(A.vis));
+}
+
+static void show_tab(int i)
+{
+    A.vis_full = i == 3 && !A.vis_full;
+    if (i == 0) A.left = LEFT_FILES, A.focus = FOCUS_LEFT;
+    if (i == 1) {
+        /* A second press leaves the open playlist. */
+        if (A.focus == FOCUS_LEFT && A.left == LEFT_EDIT) app_close_edit();
+        A.left = A.edit_path ? LEFT_EDIT : LEFT_PLAYLISTS;
+        A.focus = FOCUS_LEFT;
+    }
+    if (i == 2) A.focus = FOCUS_QUEUE;
+}
+
+static void go_up(void)
+{
+    char *from = xstrdup(path_base(A.dir)), *up = path_dir(A.dir);
+    app_open_dir(up, from);
+    free(up);
+    free(from);
+}
+
+/* Marked files, or the one under the cursor. */
+static strlist selected_files(void)
+{
+    strlist l = {0};
+    for (int i = 0; i < A.files.n; i++)
+        if (A.files.v[i].marked) strlist_push(&l, path_join(A.dir, A.files.v[i].name));
+    int i = view_index(&A.files_view);
+    if (!l.n && i >= 0 && A.files.v[i].type != ENTRY_UP) strlist_push(&l, path_join(A.dir, A.files.v[i].name));
+    return l;
+}
+
+static void clear_marks(void)
+{
+    tracklist *l = app_tracks();
+    if (l) tl_unmark(l);
+    else if (A.left == LEFT_FILES)
+        for (int i = 0; i < A.files.n; i++) A.files.v[i].marked = false;
+}
+
+static void selected_tracks(tracklist *out)
+{
+    tracklist *l = app_tracks();
+    bool group = tl_marked(l) > 0;
+    int cur = view_index(app_view());
+    for (int i = 0; i < l->n; i++)
+        if (group ? l->v[i]->marked : i == cur) tl_append(out, l->v[i]);
+}
+
+static void add_selection(int how)
+{
+    if (app_tracks()) {
+        tracklist t = {0};
+        selected_tracks(&t);
+        clear_marks();
+        app_add_tracks(&t, how);
+        tl_free(&t);
+    } else if (A.left == LEFT_FILES) {
+        strlist l = selected_files();
+        clear_marks();
+        if (l.n) app_add_paths(l, how);
+    } else {
+        char *path = cursor_list();
+        if (path) {
+            strlist l = {0};
+            strlist_push(&l, path);
+            app_add_paths(l, how);
+        }
+    }
+}
+
+static void add_to_playlist(void)
+{
+    tl_clear(&A.pending);
+    strlist_free(&A.pending_dirs);
+    if (app_tracks()) {
+        selected_tracks(&A.pending);
+    } else if (A.left == LEFT_FILES) {
+        strlist l = selected_files();
+        for (size_t i = 0; i < l.n; i++) {
+            if (path_is_dir(l.v[i])) {
+                strlist_push(&A.pending_dirs, xstrdup(l.v[i]));
+            } else if (playlist_is_name(l.v[i])) {
+                playlist_load(&A.pending, l.v[i]);
+            } else {
+                track *t = track_new(l.v[i]);
+                tl_append(&A.pending, t);
+                track_unref(t);
+            }
+        }
+        strlist_free(&l);
+    }
+    if (!A.pending.n && !A.pending_dirs.n) return;
+    clear_marks();
+    open_menu("Add to playlist", target_chosen);
+    menu_add("+ New playlist");
+    for (int i = 0; i < A.lists.n; i++) menu_add(A.lists.v[i].name);
+    if (A.lists.n) A.menu.cur = 1;
+}
+
+static void activate(void)
+{
+    int i = view_index(app_view());
+    if (i < 0) return;
+    if (A.focus == FOCUS_QUEUE) {
+        app_play(A.queue.v[i], 0, true);
+    } else if (A.left == LEFT_PLAYLISTS) {
+        char *path = cursor_list();
+        app_load_playlist(path, 0);
+        free(path);
+    } else if (A.left == LEFT_EDIT) {
+        app_load_playlist(A.edit_path, i);
+    } else {
+        const entry *e = &A.files.v[i];
+        if (e->type == ENTRY_UP) {
+            go_up();
+            return;
+        }
+        char *path = path_join(A.dir, e->name);
+        if (e->type == ENTRY_DIR) {
+            app_open_dir(path, NULL);
+        } else if (e->type == ENTRY_LIST) {
+            app_load_playlist(path, 0);
+        } else {
+            /* Do not pile up copies when the same file is played again. */
+            track *known = NULL;
+            for (int k = 0; k < A.queue.n && !known; k++)
+                if (!strcmp(A.queue.v[k]->path, path)) known = A.queue.v[k];
+            if (known) {
+                app_play(known, 0, true);
+                view_show(&A.queue_view, tl_index(&A.queue, known));
+            } else {
+                strlist l = {0};
+                strlist_push(&l, xstrdup(path));
+                app_add_paths(l, ADD_PLAY);
+            }
+        }
+        free(path);
+    }
+}
+
+static void toggle_mark(void)
+{
+    view *v = app_view();
+    int i = view_index(v);
+    tracklist *l = app_tracks();
+    if (i < 0) return;
+    if (l) l->v[i]->marked = !l->v[i]->marked;
+    else if (A.left == LEFT_FILES && A.files.v[i].type != ENTRY_UP) A.files.v[i].marked = !A.files.v[i].marked;
+    if (v->cur < v->n - 1) v->cur++;
+}
+
+static void mark_all(void)
+{
+    view *v = app_view();
+    tracklist *l = app_tracks();
+    if (!l && A.left != LEFT_FILES) return;
+    for (int k = 0; k < v->n; k++) { /* only what the filter shows */
+        int i = v->map[k];
+        if (l) l->v[i]->marked = true;
+        else if (A.files.v[i].type != ENTRY_UP) A.files.v[i].marked = true;
+    }
+}
+
+static void move_selection(int dir)
+{
+    tracklist *l = app_tracks();
+    view *v = app_view();
+    int i = view_index(v);
+    if (!l || i < 0) return;
+    if (v->filter[0]) {
+        toast("Clear the filter (Esc) before moving tracks");
+        return;
+    }
+    bool group = tl_marked(l) > 0;
+    track *cur = track_ref(l->v[i]);
+    if (!group) cur->marked = true;
+    app_edit_begin(l);
+    tl_move_marked(l, dir);
+    if (!group) cur->marked = false;
+    app_edit_end(l);
+    app_sync_views();
+    view_show(v, tl_index(l, cur));
+    track_unref(cur);
+}
+
+static void clear_list(void)
+{
+    tracklist *l = app_tracks();
+    if (!l || !l->n) return;
+    app_edit_begin(l);
+    tl_clear(l);
+    if (l == &A.queue) A.gone_at = 0;
+    app_edit_end(l);
+    toast("Cleared, press u to undo");
+}
+
+static void undo(bool redo)
+{
+    tracklist *l = app_tracks();
+    if (!l) return;
+    if (!(redo ? tl_redo(l) : tl_undo(l))) {
+        toast("Nothing to %s", redo ? "redo" : "undo");
+        return;
+    }
+    if (l == &A.queue) A.gone_at = MIN(A.gone_at, l->n);
+    app_edit_end(l);
+}
+
+static void show_current(void)
+{
+    int i = tl_index(&A.queue, A.current);
+    if (i < 0) return;
+    A.focus = FOCUS_QUEUE;
+    if (A.queue_view.filter[0]) {
+        A.queue_view.filter[0] = 0;
+        A.queue_view.stale = true;
+        app_sync_views();
+    }
+    view_show(&A.queue_view, i);
+}
+
+static void escape(void)
+{
+    view *v = app_view();
+    if (A.vis_full) {
+        A.vis_full = false;
+    } else if (v->filter[0]) {
+        filter_changed("");
+    } else {
+        clear_marks();
+    }
+}
+
+/* Keys that mean the same everywhere. Returns false if not handled. */
+static bool global_key(const event *ev)
+{
+    switch (ev->key) {
+    case ' ': app_toggle_pause(); break;
+    case 'n': app_next(); break;
+    case 'p': app_prev(); break;
+    case '[': app_seek_by(-5); break;
+    case ']': app_seek_by(5); break;
+    case '{': app_seek_by(-60); break;
+    case '}': app_seek_by(60); break;
+    case '+': case '=': app_set_volume(A.volume + 5); break;
+    case '-': case '_': app_set_volume(A.volume - 5); break;
+    case 'm': app_toggle_mute(); break;
+    case 's': app_set_shuffle(!A.shuffle); break;
+    case 'r': app_cycle_repeat(); break;
+    case '0': app_stop(); break;
+    case 'v': set_vis(1); break;
+    case 'V': set_vis(-1); break;
+    case 'f': A.vis_full = !A.vis_full; break;
+    case 'b': A.vis_strip = !A.vis_strip; break;
+    case 't': case 'T': open_theme_menu(); break;
+    case '?': case KEY_F1: A.modal = MODAL_HELP; A.help_top = 0; break;
+    case 'q': case CTRL('c'): A.quit = true; break;
+    case CTRL('l'): scr_invalidate(); break;
+    case CTRL('z'): term_suspend(); break;
+    case '1': case '2': case '3': case '4': show_tab((int)ev->key - '1'); break;
+    case KEY_ESC: escape(); break;
+    case 'o':
+        open_prompt("Open:", "", open_path_accepted);
+        A.prompt.paths = true;
+        break;
+    default: return false;
+    }
+    return true;
+}
+
+static void files_key(uint32_t key)
+{
+    int i = view_index(&A.files_view);
+    switch (key) {
+    case KEY_LEFT: case KEY_BACKSPACE: case 'h': go_up(); break;
+    case KEY_RIGHT: case 'l':
+        if (i >= 0 && A.files.v[i].type <= ENTRY_DIR) activate();
+        break;
+    case 'A': app_play_folder(i); break;
+    case '~': app_open_dir("~", NULL); break;
+    case '.': {
+        char *keep = i >= 0 ? xstrdup(A.files.v[i].name) : NULL;
+        A.show_hidden = !A.show_hidden;
+        app_open_dir(A.dir, keep);
+        free(keep);
+        break;
+    }
+    default: break;
+    }
+}
+
+static void playlists_key(uint32_t key)
+{
+    char *path = cursor_list();
+    switch (key) {
+    case KEY_RIGHT: case 'l': case 'e':
+        if (path) app_edit_playlist(path);
+        break;
+    case 'N': open_prompt("New playlist:", "", create_list); break;
+    case 'R':
+        if (path) {
+            char name[256];
+            const char *b = path_base(path), *e = path_ext(b);
+            snprintf(name, sizeof name, "%.*s", (int)(*e ? (size_t)(e - b - 1) : strlen(b)), b);
+            open_prompt("Rename to:", name, rename_list);
+        }
+        break;
+    case 'd': case KEY_DELETE:
+        if (path) {
+            char title[64];
+            snprintf(title, sizeof title, "Delete %.50s?", path_base(path));
+            open_menu(title, delete_answer);
+            menu_add("Keep it");
+            menu_add("Delete the playlist (music files stay)");
+        }
+        break;
+    default: break;
+    }
+    free(path);
+}
+
+static void tracks_key(uint32_t key)
+{
+    bool queue = A.focus == FOCUS_QUEUE;
+    switch (key) {
+    case KEY_LEFT: case 'h':
+        if (queue) app_seek_by(-5);
+        else app_close_edit();
+        break;
+    case KEY_BACKSPACE:
+        if (!queue) app_close_edit();
+        break;
+    case KEY_RIGHT: case 'l':
+        if (queue) app_seek_by(5);
+        break;
+    case 'd': case KEY_DELETE: app_remove_selected(); break;
+    case 'J': move_selection(1); break;
+    case 'K': move_selection(-1); break;
+    case 'S': open_sort_menu(); break;
+    case 'C': clear_list(); break;
+    case 'u': undo(false); break;
+    case 'U': case CTRL('r'): undo(true); break;
+    default: break;
+    }
+}
+
+static void main_key(const event *ev)
+{
+    view *v = app_view();
+    int page = MAX((A.focus == FOCUS_QUEUE ? A.hit.queue.h : A.hit.left.h) - 1, 1);
+    if (ev->mods & (MOD_SHIFT | MOD_ALT) && (ev->key == KEY_UP || ev->key == KEY_DOWN)) {
+        move_selection(ev->key == KEY_UP ? -1 : 1);
+        return;
+    }
+    if (ev->mods & MOD_ALT) return;
+    if (A.vis_full) {
+        if (ev->key == KEY_LEFT) app_seek_by(-5);
+        else if (ev->key == KEY_RIGHT) app_seek_by(5);
+        else if (ev->key == KEY_UP) app_set_volume(A.volume + 5);
+        else if (ev->key == KEY_DOWN) app_set_volume(A.volume - 5);
+        else global_key(ev);
+        return; /* lists are not visible, so their keys must not act */
+    }
+    if (global_key(ev)) return;
+    switch (ev->key) {
+    case KEY_TAB: A.focus = A.focus == FOCUS_LEFT ? FOCUS_QUEUE : FOCUS_LEFT; return;
+    case KEY_UP: case 'k': v->cur = MAX(v->cur - 1, 0); return;
+    case KEY_DOWN: case 'j': v->cur = MIN(v->cur + 1, MAX(v->n - 1, 0)); return;
+    case KEY_PGUP: case CTRL('b'): v->cur = MAX(v->cur - page, 0); return;
+    case KEY_PGDN: case CTRL('f'): v->cur = MIN(v->cur + page, MAX(v->n - 1, 0)); return;
+    case KEY_HOME: case 'g': v->cur = 0; return;
+    case KEY_END: case 'G': v->cur = MAX(v->n - 1, 0); return;
+    case KEY_ENTER: activate(); return;
+    case 'a': add_selection(ADD_APPEND); return;
+    case 'i': add_selection(ADD_NEXT); return;
+    case 'P': add_to_playlist(); return;
+    case 'x': case KEY_INSERT: toggle_mark(); return;
+    case CTRL('a'): mark_all(); return;
+    case 'c': show_current(); return;
+    case 'w':
+        if (A.queue.n) open_prompt("Save the queue as:", "", save_queue_named);
+        else toast("The queue is empty");
+        return;
+    case '/':
+        open_prompt("Filter:", v->filter, NULL);
+        A.prompt.on_change = filter_changed;
+        A.prompt.on_cancel = filter_cancelled;
+        return;
+    default: break;
+    }
+    if (app_tracks()) tracks_key(ev->key);
+    else if (A.left == LEFT_FILES) files_key(ev->key);
+    else playlists_key(ev->key);
+}
+
+/* --------------------------------------------------------------- mouse --- */
+
+static bool within(rect r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
+
+static bool double_click(int x, int y)
+{
+    static uint64_t last;
+    static int lx, ly;
+    uint64_t now = now_ns();
+    bool twice = now - last < 400000000 && x == lx && y == ly;
+    last = twice ? 0 : now;
+    lx = x;
+    ly = y;
+    return twice;
+}
+
+static void main_press(const event *ev, bool drag)
+{
+    static enum { GRAB_NONE, GRAB_SEEK, GRAB_VOLUME } grab;
+    int x = ev->x, y = ev->y;
+    if (!drag) grab = within(A.hit.progress, x, y) ? GRAB_SEEK : within(A.hit.volume, x, y) ? GRAB_VOLUME : GRAB_NONE;
+    if (grab == GRAB_SEEK) {
+        if (A.st.duration > 0)
+            app_seek_to(A.st.duration * CLAMP((x - A.hit.progress.x) / (double)MAX(A.hit.progress.w - 1, 1), 0.0, 1.0));
+        return;
+    }
+    if (grab == GRAB_VOLUME) {
+        app_set_volume((x - A.hit.volume.x + 1) * 100 / MAX(A.hit.volume.w, 1));
+        return;
+    }
+    if (drag) return;
+    bool twice = double_click(x, y);
+    for (int i = 0; i < 4; i++)
+        if (within(A.hit.tabs[i], x, y)) {
+            show_tab(i);
+            return;
+        }
+    if (within(A.hit.vis, x, y)) {
+        if (twice) A.vis_full = !A.vis_full;
+        return;
+    }
+    bool left = within(A.hit.left, x, y), queue = within(A.hit.queue, x, y);
+    if (!left && !queue) return;
+    A.focus = left ? FOCUS_LEFT : FOCUS_QUEUE;
+    view *v = app_view();
+    int row = v->top + y - (left ? A.hit.left.y : A.hit.queue.y);
+    if (row >= v->n) return;
+    v->cur = row;
+    if (ev->mods & MOD_CTRL) toggle_mark();
+    else if (twice) activate();
+}
+
+static void mouse(const event *ev)
+{
+    int x = ev->x, y = ev->y;
+    if (A.modal == MODAL_HELP) {
+        if (ev->type == EV_WHEEL) A.help_top += ev->delta * 3;
+        else if (ev->type == EV_PRESS) A.modal = MODAL_NONE;
+    } else if (A.modal == MODAL_MENU) {
+        if (ev->type == EV_WHEEL) {
+            menu_move(A.menu.cur + ev->delta);
+        } else if (ev->type == EV_PRESS) {
+            int row = A.menu.top + y - A.hit.menu.y;
+            if (!within(A.hit.menu, x, y)) menu_cancel();
+            else if (row < (int)A.menu.items.n) menu_move(row), menu_accept();
+        }
+    } else if (A.modal == MODAL_NONE) {
+        if (ev->type != EV_WHEEL) {
+            main_press(ev, ev->type == EV_DRAG);
+        } else if (within(A.hit.left, x, y) || within(A.hit.queue, x, y)) {
+            view *v = &A.queue_view;
+            if (within(A.hit.left, x, y))
+                v = A.left == LEFT_FILES ? &A.files_view : A.left == LEFT_EDIT ? &A.edit_view : &A.lists_view;
+            v->cur = CLAMP(v->cur + ev->delta * 3, 0, MAX(v->n - 1, 0));
+        } else {
+            app_set_volume(A.volume - ev->delta * 5);
+        }
+    }
+}
+
+void input_event(const event *ev)
+{
+    A.dirty = true;
+    if (ev->type == EV_PASTE) {
+        if (A.modal == MODAL_PROMPT) {
+            prompt_insert(ev->text);
+            if (A.prompt.on_change) A.prompt.on_change(A.prompt.text);
+        }
+        return;
+    }
+    if (ev->type != EV_KEY) {
+        mouse(ev);
+        return;
+    }
+    switch (A.modal) {
+    case MODAL_MENU: menu_key(ev); break;
+    case MODAL_PROMPT: prompt_key(ev); break;
+    case MODAL_HELP: {
+        int page = MAX(A.hit.menu.h - 1, 1);
+        if (ev->key == KEY_DOWN || ev->key == 'j') A.help_top++;
+        else if (ev->key == KEY_UP || ev->key == 'k') A.help_top--;
+        else if (ev->key == KEY_PGDN || ev->key == ' ') A.help_top += page;
+        else if (ev->key == KEY_PGUP) A.help_top -= page;
+        else A.modal = MODAL_NONE;
+        break;
+    }
+    case MODAL_NONE: main_key(ev); break;
+    }
+}

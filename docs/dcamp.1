@@ -1,0 +1,63 @@
+.TH DCAMP 1 "2026-12-19" "dcamp 1.0.0" "User Commands"
+.SH NAME
+dcamp \- music player for the terminal
+.SH SYNOPSIS
+.B dcamp
+[\fIoptions\fR] [\fIfile\fR | \fIfolder\fR | \fIplaylist\fR ...]
+.SH DESCRIPTION
+.B dcamp
+plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF files. It offers a file browser,
+a play queue, playlists, colour themes and audio visualizers.
+Arguments are added to the queue and played. Without arguments it restores the
+queue and the position of the last session.
+.SH OPTIONS
+.TP
+.BR \-t ", " \-\-theme " \fINAME\fR"
+Use a colour theme. The choice is remembered.
+.TP
+.BR \-v ", " \-\-visualizer " \fINAME\fR"
+Use a visualizer style.
+.TP
+.BR \-f ", " \-\-fps " \fIN\fR"
+Frames per second of the visualizer, 5 to 60. The default is 30.
+.TP
+.BR \-c ", " \-\-color " \fIMODE\fR"
+Colours to use: \fBauto\fR, \fBtrue\fR, \fB256\fR, \fB16\fR or \fBnone\fR.
+.TP
+.BR \-n ", " \-\-null\-output
+Play silently, without a sound device.
+.TP
+.BR \-l ", " \-\-list
+List themes and visualizers.
+.TP
+.BR \-p ", " \-\-probe " \fIFILE\fR ..."
+Print information about files and test decoding.
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH KEYS
+Press
+.B ?
+inside the program for the complete list.
+.SH FILES
+.TP
+.I ~/.local/share/dcamp/playlists/
+Playlists in M3U format.
+.TP
+.I ~/.local/state/dcamp/
+Settings, queue and position, written on exit.
+.TP
+.I ~/.config/dcamp/themes/*.theme
+User themes.
+.SH ENVIRONMENT
+.BR XDG_DATA_HOME ", " XDG_STATE_HOME " and " XDG_CONFIG_HOME
+change the locations above.
+.BR COLORTERM " and " TERM
+determine the number of colours;
+.B NO_COLOR
+turns colours off.
+.SH EXIT STATUS
+0 on success, 1 on failure and 2 for invalid options.

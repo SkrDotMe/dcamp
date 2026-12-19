@@ -1,0 +1,17 @@
+/* Audio visualizers, drawn into any rectangle of the screen. */
+#ifndef VIS_H
+#define VIS_H
+
+#include "term.h"
+
+typedef enum {
+    VIS_BARS, VIS_MIRROR, VIS_WAVE, VIS_SPECTROGRAM, VIS_VECTOR, VIS_VU, VIS_FIRE, VIS_COUNT,
+} vis_mode;
+
+const char *vis_name(vis_mode m);
+int vis_find(const char *name); /* -1 if unknown */
+/* Advances the animation by dt seconds and draws it. Returns false once the
+ * picture has come to rest, so that the caller can stop refreshing. */
+bool vis_draw(vis_mode m, rect r, float dt);
+
+#endif
