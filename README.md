@@ -68,6 +68,18 @@ Radio stations with an https address need OpenSSL 1.1 or 3, which practically ev
 distribution installs by default. It is loaded when the first such station is
 played; everything else works without it.
 
+### Optional: libraries for the debug build
+
+**You can skip this.** Building with `make`, installing and using dcamp do not need it.
+Only `make debug`, a build for developers, uses AddressSanitizer and
+UndefinedBehaviorSanitizer, which look for memory errors. If the linker then says
+`cannot find libasan.so`, install them:
+
+| System | Command |
+|---|---|
+| Fedora, RHEL, Rocky, Alma | `sudo dnf install libasan libubsan` |
+| Debian, Ubuntu | `sudo apt install build-essential`, which has them |
+
 ## Use
 
 ```sh
