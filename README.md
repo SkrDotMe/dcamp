@@ -25,7 +25,7 @@ source, so there is nothing to install besides the program itself.
   with commands such as `dcamp --next`
 - **Seven visualizers:** spectrum, mirrored stereo spectrum, wave, spectrogram,
   stereo field, VU meter and fire
-- **14 colour themes** with live preview, plus your own
+- **27 colour themes** with live preview, plus your own
 - **Keyboard and mouse**, Unicode file names, terminals from 24x8 upwards
 - **Light:** about 1-2 % of one CPU core with a visualizer running, none while
   paused, and around 10 MB of memory
@@ -199,18 +199,57 @@ work without any setup, and so does `playerctl`.
 | `~/.local/state/dcamp/`                | settings, queue and position, saved on exit; play counts and favourites |
 | `~/.cache/dcamp/library`               | search index, can be deleted at any time     |
 | `~/.config/dcamp/themes/*.theme`       | your own themes                              |
+| `~/.config/dc/config`                  | optional settings shared by the dc programs  |
 
 The `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `XDG_CONFIG_HOME`
 variables are respected.
 
+### Themes
+
+| Theme | |
+|---|---|
+| `default` | the original dcamp colours, on dark blue |
+| `midnight` | dark blue with clear colors |
+| `nord`, `gruvbox`, `dracula`, `solarized`, `tokyo-night`, `catppuccin`, `rose-pine` | the well-known palettes |
+| `ember` | glowing reds and yellows |
+| `paper`, `snow` | light: warm and cool |
+| `green`, `amber` | old monitors |
+| `contrast` | strong colors on black, the easiest to read |
+| `colorblind` | nothing depends on telling red from green |
+| `mono` | grays only |
+| `terminal` | the 16 colors and the background of your terminal |
+| `aurora`, `forest`, `candy`, `lagoon`, `neon`, `fjord`, `harvest` | more colorful ones |
+| `slate`, `teletext` | calm grays; bright colors on black, like on an old TV |
+
+Press `t` and go through them with the arrow keys. `Enter` keeps the one on the
+screen, `Esc` brings the old one back.
+
+### Settings shared by the dc programs
+
+This is optional. If you make the file `~/.config/dc/config`, all dc programs that
+know it take their theme from there, and choosing one in any of them changes it for
+all:
+
+```ini
+theme = nord
+background = theme   # or terminal: leave the background alone
+color = auto         # or none, 16, 256, true
+```
+
+If it has a theme, dcamp starts with that, not with the last one used. `--theme`
+goes before it. Your own themes can be in `~/.config/dc/themes/NAME.theme`, with lines such as
+`background = #101418`; the names of the colors are in `dckit.h`.
+
 ### Custom themes
+
+These are only for dcamp, and can also set the colours of the visualizers.
 
 The file name becomes the theme name. Keys that are left out come from the
 default theme. A colour is `#rrggbb`, `ansi0` to `ansi15`, or `default` for the
 terminal's own, which also keeps a transparent background.
 
 ```ini
-# ~/.config/dcamp/themes/Forest.theme
+# ~/.config/dcamp/themes/Moss.theme
 background   = #101a14
 foreground   = #dfe9dc
 dim          = #73866f
