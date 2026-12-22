@@ -37,6 +37,7 @@ source, so there is nothing to install besides the program itself.
 | | |
 |---|---|
 | ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "Nord" theme |
+| ![Station search](docs/screenshots/stations.png) Searching for radio stations in Finland, "Tokyo Night" theme | ![Internet radio](docs/screenshots/radio.png) Radio stations in the queue, with the current song in the bottom line, "Catppuccin Mocha" theme |
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
 | ![Fire](docs/screenshots/fire.png) Full-screen fire, "Ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "Synthwave" theme |
 
@@ -130,8 +131,6 @@ If you know the address of a station, press `o` and paste it, or give it on the
 command line. Both the address of the stream itself and that of an `.m3u` or `.pls`
 file on a web server work. The station joins the queue under the name that it gives
 itself, and the bottom line shows the current song if the station announces it.
-
-![Radio stations in the queue, with the current song in the bottom line](docs/screenshots/radio.png)
 
 Stations can be kept like tracks: `*` adds one to the favourites and `P` to a playlist,
 for example one called "Radio". Playlists with stations from other programs work too.
