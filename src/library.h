@@ -26,5 +26,8 @@ bool library_progress(size_t *done, size_t *total);
 /* Appends up to max tracks that contain every word of the query in their
  * tags or path. Returns the number of all matches. */
 int library_search(const char *query, tracklist *out, int max);
+/* Appends the songs that joined the library last, newest first; those of one
+ * folder that arrived together stay in order. */
+void library_recent(tracklist *out, int max);
 
 #endif

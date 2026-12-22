@@ -14,13 +14,18 @@ const help_line help_lines[] = {
     {"{  }", "back / forward 1 minute"},
     {"+  -  m", "volume up / down, mute"},
     {"M", "even out loudness: by album, by track, off"},
+    {"e  E", "equalizer with presets, turn it on or off"},
+    {"X", "crossfade between tracks; albums stay gapless"},
+    {"z", "sleep timer: fade out and pause after a while"},
     {"s  r  0", "shuffle, repeat (off, all, one), stop"},
     {NULL, "View"},
     {"1 2 3 4  Tab", "files, playlists, queue, visualizer; switch panel"},
     {"5  F", "search the whole music library"},
+    {"6  y", "lyrics of the current track"},
     {"v  V", "next / previous visualizer style"},
     {"f  b", "full screen visualizer, show or hide its panel"},
     {"t", "choose a theme with live preview"},
+    {"*", "add the track to the favourites or remove it"},
     {"/  Esc", "filter the list, clear the filter and marks"},
     {"Up Down j k", "move; PgUp, PgDn, Home/g and End/G jump"},
     {"?  q  Ctrl-L", "help, quit, redraw"},
@@ -50,6 +55,13 @@ const help_line help_lines[] = {
     {"Enter  a", "play (replaces the queue), add to the queue"},
     {"Right", "open for editing; changes are saved at once"},
     {"N  R  d", "new, rename, delete"},
+    {"\xe2\x98\x85 lists", "make themselves; d takes tracks off the favourites"},
+    {NULL, "Lyrics"},
+    {"Up Down  Enter", "look around, continue the music from that line"},
+    {"Esc  Left", "follow the music again, back to the files"},
+    {NULL, "Equalizer"},
+    {"Left Right  Up Down", "choose a band, change its level"},
+    {"p P  Space  0", "next / previous preset, on or off, reset the band"},
     {NULL, "Mouse"},
     {"click, wheel", "select, scroll, seek on the bar, set the volume"},
     {"double click", "same as Enter"},
@@ -271,6 +283,41 @@ static void sort_selected(int i)
     app_edit_end(l);
 }
 
+static const int crossfade_choices[] = {0, 2, 3, 4, 6, 8, 10, 12};
+
+static void crossfade_chosen(int i) { app_set_crossfade(crossfade_choices[i]); }
+
+static void open_crossfade_menu(void)
+{
+    open_menu("Crossfade", crossfade_chosen);
+    for (size_t i = 0; i < LEN(crossfade_choices); i++) {
+        char text[32];
+        snprintf(text, sizeof text, "%d seconds", crossfade_choices[i]);
+        menu_add(i ? text : "Off");
+        if (crossfade_choices[i] <= A.crossfade) A.menu.cur = (int)i;
+    }
+}
+
+static const int sleep_choices[] = {0, SLEEP_AFTER_TRACK, 10, 15, 20, 30, 45, 60, 90, 120};
+
+static void sleep_chosen(int i) { app_set_sleep(sleep_choices[i]); }
+
+static void open_sleep_menu(void)
+{
+    char text[64];
+    int left = app_sleep_minutes();
+    if (left) snprintf(text, sizeof text, "Sleep timer \xc2\xb7 %d min left", left);
+    else snprintf(text, sizeof text, "Sleep timer");
+    open_menu(text, sleep_chosen);
+    menu_add("Off");
+    menu_add("At the end of this track");
+    for (size_t i = 2; i < LEN(sleep_choices); i++) {
+        snprintf(text, sizeof text, "%d minutes", sleep_choices[i]);
+        menu_add(text);
+    }
+    A.menu.cur = A.sleep_track ? 1 : left ? 0 : 5;
+}
+
 static void open_sort_menu(void)
 {
     open_menu("Sort", sort_selected);
@@ -351,10 +398,17 @@ static void save_queue_named(const char *name)
     free(path);
 }
 
+/* The playlist file under the cursor, NULL if it is an automatic list. */
 static char *cursor_list(void)
 {
     int i = view_index(&A.lists_view);
-    return i >= 0 ? path_join(A.list_dir, A.lists.v[i].name) : NULL;
+    return i >= 0 && A.lists.v[i].type == ENTRY_LIST ? path_join(A.list_dir, A.lists.v[i].name) : NULL;
+}
+
+static auto_list cursor_auto(void)
+{
+    int i = view_index(&A.lists_view);
+    return i >= 0 ? app_auto_find(&A.lists.v[i]) : AUTO_NONE;
 }
 
 static void create_list(const char *name)
@@ -440,7 +494,7 @@ static void show_tab(int i)
     if (i == 1) {
         /* A second press leaves the open playlist. */
         if (A.focus == FOCUS_LEFT && A.left == LEFT_EDIT) app_close_edit();
-        A.left = A.edit_path ? LEFT_EDIT : LEFT_PLAYLISTS;
+        A.left = A.edit_path || A.edit_auto ? LEFT_EDIT : LEFT_PLAYLISTS;
         A.focus = FOCUS_LEFT;
     }
     if (i == 2) A.focus = FOCUS_QUEUE;
@@ -448,6 +502,7 @@ static void show_tab(int i)
         app_open_search();
         if (A.library) open_search_prompt();
     }
+    if (i == 5) app_open_lyrics();
 }
 
 static void go_up(void)
@@ -498,8 +553,15 @@ static void add_selection(int how)
         strlist l = selected_files();
         clear_marks();
         if (l.n) app_add_paths(l, how);
-    } else {
+    } else if (A.left == LEFT_PLAYLISTS) {
         char *path = cursor_list();
+        if (cursor_auto()) {
+            tracklist t = {0};
+            app_auto_collect(cursor_auto(), &t);
+            if (t.n) app_add_tracks(&t, how);
+            else toast("The list is empty");
+            tl_free(&t);
+        }
         if (path) {
             strlist l = {0};
             strlist_push(&l, path);
@@ -533,8 +595,33 @@ static void add_to_playlist(void)
     clear_marks();
     open_menu("Add to playlist", target_chosen);
     menu_add("+ New playlist");
-    for (int i = 0; i < A.lists.n; i++) menu_add(A.lists.v[i].name);
-    if (A.lists.n) A.menu.cur = 1;
+    for (int i = 0; i < A.lists.n; i++)
+        if (A.lists.v[i].type == ENTRY_LIST) menu_add(A.lists.v[i].name);
+    if (A.menu.items.n > 1) A.menu.cur = 1;
+}
+
+/* Acts on the selection, or on the current track where no list is shown. */
+static void toggle_favourite(void)
+{
+    tracklist t = {0};
+    if (A.vis_full || (A.focus == FOCUS_LEFT && (A.left == LEFT_LYRICS || A.left == LEFT_PLAYLISTS))) {
+        if (A.current) tl_append(&t, A.current);
+    } else if (app_tracks()) {
+        selected_tracks(&t);
+        clear_marks();
+    } else {
+        strlist l = selected_files();
+        clear_marks();
+        for (size_t i = 0; i < l.n; i++) {
+            if (path_is_dir(l.v[i]) || playlist_is_name(l.v[i])) continue;
+            track *k = track_new(l.v[i]);
+            tl_append(&t, k);
+            track_unref(k);
+        }
+        strlist_free(&l);
+    }
+    app_like(&t);
+    tl_free(&t);
 }
 
 /* Plays a file. One that is in the queue already is not added again. */
@@ -567,10 +654,15 @@ static void activate(void)
         app_play(A.queue.v[i], 0, true);
     } else if (A.left == LEFT_PLAYLISTS) {
         char *path = cursor_list();
-        app_load_playlist(path, 0);
+        if (path) app_load_playlist(path, 0);
+        else app_play_auto(cursor_auto(), 0);
         free(path);
     } else if (A.left == LEFT_EDIT) {
-        app_load_playlist(A.edit_path, i);
+        if (A.edit_auto) app_play_auto(A.edit_auto, i);
+        else app_load_playlist(A.edit_path, i);
+    } else if (A.left == LEFT_LYRICS) {
+        A.lyrics_moved = 0;
+        if (A.lyrics.synced) app_seek_to(A.lyrics.v[i].time);
     } else if (A.left == LEFT_SEARCH) {
         play_now(A.found.v[i]->path, A.found.v[i]);
     } else {
@@ -619,7 +711,7 @@ static void move_selection(int dir)
     tracklist *l = app_tracks();
     view *v = app_view();
     int i = view_index(v);
-    if (!l || i < 0 || l == &A.found) return;
+    if (!l || i < 0 || l == &A.found || (l == &A.edit && A.edit_auto)) return;
     if (v->filter[0]) {
         toast("Clear the filter (Esc) before moving tracks");
         return;
@@ -680,8 +772,15 @@ static void escape(void)
     } else if (v->filter[0]) {
         filter_changed("");
     } else {
+        A.lyrics_moved = 0;
         clear_marks();
     }
+}
+
+static void toggle_eq(void)
+{
+    A.eq.on = !A.eq.on;
+    app_apply_eq();
 }
 
 /* Keys that mean the same everywhere. Returns false if not handled. */
@@ -702,6 +801,14 @@ static bool global_key(const event *ev)
     case 'r': app_set_repeat((A.repeat + 1) % 3); break;
     case 'M': app_set_gain((gain_mode)((A.gain + 2) % 3)); break;
     case '0': app_stop(); break;
+    case 'e': A.modal = MODAL_EQ; break;
+    case 'E':
+        toggle_eq();
+        toast("Equalizer: %s", A.eq.on ? "on" : "off");
+        break;
+    case 'X': open_crossfade_menu(); break;
+    case 'z': open_sleep_menu(); break;
+    case '*': toggle_favourite(); break;
     case 'v': set_vis(1); break;
     case 'V': set_vis(-1); break;
     case 'f': A.vis_full = !A.vis_full; break;
@@ -711,8 +818,9 @@ static bool global_key(const event *ev)
     case 'q': case CTRL('c'): A.quit = true; break;
     case CTRL('l'): scr_invalidate(); break;
     case CTRL('z'): term_suspend(); break;
-    case '1': case '2': case '3': case '4': case '5': show_tab((int)ev->key - '1'); break;
+    case '1': case '2': case '3': case '4': case '5': case '6': show_tab((int)ev->key - '1'); break;
     case 'F': show_tab(4); break;
+    case 'y': show_tab(5); break;
     case KEY_ESC: escape(); break;
     case 'o':
         open_prompt("Open:", "", open_path_accepted);
@@ -749,8 +857,9 @@ static void playlists_key(uint32_t key)
 {
     char *path = cursor_list();
     switch (key) {
-    case KEY_RIGHT: case 'l': case 'e':
+    case KEY_RIGHT: case 'l':
         if (path) app_edit_playlist(path);
+        else if (cursor_auto()) app_open_auto(cursor_auto());
         break;
     case 'N': open_prompt("New playlist:", "", create_list); break;
     case 'R':
@@ -775,11 +884,32 @@ static void playlists_key(uint32_t key)
     free(path);
 }
 
+/* Keys that would change the list. */
+static bool is_edit_key(uint32_t key)
+{
+    switch (key) {
+    case 'd': case KEY_DELETE: case 'J': case 'K': case 'S': case 'C': case 'u': case 'U': case CTRL('r'): return true;
+    default: return false;
+    }
+}
+
 static void tracks_key(uint32_t key)
 {
     bool queue = A.focus == FOCUS_QUEUE;
     if (!queue && A.left == LEFT_SEARCH) { /* results cannot be edited */
         if (key == KEY_LEFT || key == 'h' || key == KEY_BACKSPACE) A.left = LEFT_FILES;
+        return;
+    }
+    if (!queue && A.edit_auto && is_edit_key(key)) {
+        if (A.edit_auto == AUTO_FAVOURITES && (key == 'd' || key == KEY_DELETE)) {
+            tracklist t = {0};
+            selected_tracks(&t);
+            clear_marks();
+            app_unlike(&t);
+            tl_free(&t);
+        } else {
+            toast("This list makes itself; P adds its tracks to one of your own");
+        }
         return;
     }
     switch (key) {
@@ -855,7 +985,49 @@ static void main_key(const event *ev)
     }
     if (app_tracks()) tracks_key(ev->key);
     else if (A.left == LEFT_FILES) files_key(ev->key);
-    else playlists_key(ev->key);
+    else if (A.left == LEFT_PLAYLISTS) playlists_key(ev->key);
+    else if (ev->key == KEY_LEFT || ev->key == 'h' || ev->key == KEY_BACKSPACE) A.left = LEFT_FILES;
+}
+
+/* ----------------------------------------------------------- equalizer --- */
+
+static void set_band(int band, int db)
+{
+    A.eq_band = CLAMP(band, 0, EQ_BANDS - 1);
+    A.eq.db[A.eq_band] = (int8_t)CLAMP(db, -EQ_MAX_DB, EQ_MAX_DB);
+    A.eq.on = true;
+    app_apply_eq();
+}
+
+static void step_preset(int step)
+{
+    int n = eq_preset_count(), i = eq_preset_of(&A.eq);
+    eq_preset_apply(&A.eq, i < 0 ? 0 : (i + step + n) % n);
+    A.eq.on = true;
+    app_apply_eq();
+}
+
+static void eq_key(const event *ev)
+{
+    int b = A.eq_band, db = A.eq.db[b];
+    switch (ev->key) {
+    case KEY_LEFT: case 'h': A.eq_band = MAX(b - 1, 0); break;
+    case KEY_RIGHT: case 'l': A.eq_band = MIN(b + 1, EQ_BANDS - 1); break;
+    case KEY_HOME: A.eq_band = 0; break;
+    case KEY_END: A.eq_band = EQ_BANDS - 1; break;
+    case KEY_UP: case 'k': set_band(b, db + 1); break;
+    case KEY_DOWN: case 'j': set_band(b, db - 1); break;
+    case KEY_PGUP: set_band(b, db + 3); break;
+    case KEY_PGDN: set_band(b, db - 3); break;
+    case '0': set_band(b, 0); break;
+    case 'p': case KEY_TAB: step_preset(1); break;
+    case 'P': step_preset(-1); break;
+    case ' ': case 'E': toggle_eq(); break;
+    case '+': case '=': app_set_volume(A.volume + 5); break;
+    case '-': case '_': app_set_volume(A.volume - 5); break;
+    case KEY_ESC: case KEY_ENTER: case 'e': case 'q': case CTRL('c'): A.modal = MODAL_NONE; break;
+    default: break;
+    }
 }
 
 /* --------------------------------------------------------------- mouse --- */
@@ -890,7 +1062,7 @@ static void main_press(const event *ev, bool drag)
     }
     if (drag) return;
     bool twice = double_click(x, y);
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < TABS; i++)
         if (within(A.hit.tabs[i], x, y)) {
             show_tab(i);
             return;
@@ -904,16 +1076,33 @@ static void main_press(const event *ev, bool drag)
     A.focus = left ? FOCUS_LEFT : FOCUS_QUEUE;
     view *v = app_view();
     int row = v->top + y - (left ? A.hit.left.y : A.hit.queue.y);
-    if (row >= v->n) return;
+    if (left && A.left == LEFT_LYRICS) row = y - A.hit.left.y < (int)LEN(A.hit.lyric_rows) ? A.hit.lyric_rows[y - A.hit.left.y] : -1;
+    if (row < 0 || row >= v->n) return;
     v->cur = row;
     if (ev->mods & MOD_CTRL) toggle_mark();
     else if (twice) activate();
 }
 
+/* The sliders fill A.hit.menu, with 0 dB in the middle row. */
+static void eq_mouse(const event *ev)
+{
+    rect r = A.hit.menu;
+    bool inside = within(r, ev->x, ev->y);
+    if (!inside || !r.w || r.h < 3) {
+        if (ev->type == EV_PRESS && ev->y >= r.y + r.h + 3) A.modal = MODAL_NONE;
+        return;
+    }
+    int band = MIN((ev->x - r.x) * EQ_BANDS / r.w, EQ_BANDS - 1), half = r.h / 2;
+    if (ev->type == EV_WHEEL) set_band(band, A.eq.db[band] - ev->delta);
+    else set_band(band, (r.y + half - ev->y) * EQ_MAX_DB / half);
+}
+
 static void mouse(const event *ev)
 {
     int x = ev->x, y = ev->y;
-    if (A.modal == MODAL_HELP) {
+    if (A.modal == MODAL_EQ) {
+        eq_mouse(ev);
+    } else if (A.modal == MODAL_HELP) {
         if (ev->type == EV_WHEEL) A.help_top += ev->delta * 3;
         else if (ev->type == EV_PRESS) A.modal = MODAL_NONE;
     } else if (A.modal == MODAL_MENU) {
@@ -939,9 +1128,8 @@ static void mouse(const event *ev)
     }
 }
 
-void input_event(const event *ev)
+static void dispatch(const event *ev)
 {
-    A.dirty = true;
     if (ev->type == EV_PASTE) {
         if (A.modal == MODAL_PROMPT) {
             prompt_insert(ev->text);
@@ -956,6 +1144,7 @@ void input_event(const event *ev)
     switch (A.modal) {
     case MODAL_MENU: menu_key(ev); break;
     case MODAL_PROMPT: prompt_key(ev); break;
+    case MODAL_EQ: eq_key(ev); break;
     case MODAL_HELP: {
         int page = MAX(A.hit.menu.h - 1, 1);
         if (ev->key == KEY_DOWN || ev->key == 'j') A.help_top++;
@@ -967,4 +1156,13 @@ void input_event(const event *ev)
     }
     case MODAL_NONE: main_key(ev); break;
     }
+}
+
+void input_event(const event *ev)
+{
+    int line = A.lyrics_view.cur;
+    A.dirty = true;
+    dispatch(ev);
+    /* Whoever scrolls the lyrics wants to read, so let go of the music. */
+    if (A.left == LEFT_LYRICS && A.lyrics_view.cur != line) A.lyrics_moved = now_ns();
 }

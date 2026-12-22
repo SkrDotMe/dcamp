@@ -1,4 +1,4 @@
-.TH DCAMP 1 "2026-12-19" "dcamp 1.1.0" "User Commands"
+.TH DCAMP 1 "2026-12-22" "dcamp 1.2.0" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
@@ -10,7 +10,7 @@ dcamp \- music player for the terminal
 .SH DESCRIPTION
 .B dcamp
 plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF files. It offers a file browser,
-a play queue, playlists, colour themes and audio visualizers.
+a play queue, playlists, an equalizer, lyrics, colour themes and audio visualizers.
 Arguments are added to the queue and played. Without arguments it restores the
 queue and the position of the last session.
 .SH OPTIONS
@@ -31,6 +31,14 @@ Colours to use: \fBauto\fR, \fBtrue\fR, \fB256\fR, \fB16\fR or \fBnone\fR.
 Even out the loudness with the ReplayGain values in the files: by \fBalbum\fR
 (the default), by \fBtrack\fR or \fBoff\fR. The choice is remembered.
 .TP
+.BR \-e ", " \-\-equalizer " \fINAME\fR"
+Use an equalizer preset such as \fBBass\fR or \fBSpeech\fR, or \fBoff\fR. The
+choice is remembered.
+.TP
+.BR \-\-crossfade " \fISECONDS\fR"
+Overlap successive tracks by up to 12 seconds; 0 turns it off. Consecutive tracks of
+an album stay gapless. The choice is remembered.
+.TP
 .BR \-\-library " \fIDIR\fR"
 The music folder that the search covers. The choice is remembered. The default is
 the music folder of the desktop.
@@ -39,7 +47,7 @@ the music folder of the desktop.
 Play silently, without a sound device.
 .TP
 .BR \-l ", " \-\-list
-List themes and visualizers.
+List themes, visualizers and equalizer presets.
 .TP
 .BR \-p ", " \-\-probe " \fIFILE\fR ..."
 Print information about files and test decoding.
@@ -65,6 +73,10 @@ M:SS or as H:MM:SS.
 .BR \-\-volume " [\fB+\fR|\fB\-\fR]\fIN\fR"
 Set the volume in percent, or change it.
 .TP
+.BR \-\-sleep " \fIMINUTES\fR"
+Fade the music out and pause when the time is up. \fBtrack\fR stops after the
+current track and \fBoff\fR cancels the timer.
+.TP
 .BR \-\-add " \fIFILE\fR ..."
 Add files, folders or playlists to the queue.
 .TP
@@ -86,7 +98,10 @@ inside the program for the complete list.
 Playlists in M3U format.
 .TP
 .I ~/.local/state/dcamp/
-Settings, queue and position, written on exit.
+Settings, queue and position, written on exit, and the listening history.
+.TP
+.I NAME.lrc
+Lyrics of the audio file \fINAME\fR in the same folder.
 .TP
 .I ~/.cache/dcamp/library
 Index of the music library. It can be deleted at any time.

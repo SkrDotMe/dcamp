@@ -16,12 +16,14 @@
 #include "stb_vorbis.c"
 
 #define MAX_TEXT 1024 /* longest tag value kept, in bytes */
+#define MAX_LYRICS ((size_t)128 << 10)
 
 void tags_free(tags *t)
 {
     free(t->title);
     free(t->artist);
     free(t->album);
+    free(t->lyrics);
     *t = (tags){0};
 }
 
@@ -39,6 +41,38 @@ static void set_text(char **dst, const char *s, size_t n)
         while (n && ((unsigned char)s[n] & 0xc0) == 0x80) n--;
     }
     *dst = xstrndup(s, n);
+}
+
+/* -------------------------------------------------------------- lyrics --- */
+
+/* True if any line starts with a time such as "[01:23". */
+static bool has_stamps(const char *s, size_t n)
+{
+    for (const char *p = s, *end = s + n; (p = memchr(p, '[', (size_t)(end - p))); p++)
+        for (const char *q = p + 1; q < end && q < p + 5; q++) {
+            if (*q == ':' && q > p + 1) return true;
+            if (*q < '0' || *q > '9') break;
+        }
+    return false;
+}
+
+/* Lyrics with times win over plain ones, otherwise the first ones are kept. */
+static void set_lyrics(tags *t, const char *s, size_t n)
+{
+    n = MIN(n, MAX_LYRICS);
+    bool synced = n && has_stamps(s, n);
+    if (!t->want_lyrics || !n || (t->lyrics && (t->lyrics_synced || !synced))) return;
+    free(t->lyrics);
+    t->lyrics = xstrndup(s, n);
+    t->lyrics_synced = synced;
+}
+
+static bool is_lyrics_key(const char *key, size_t n)
+{
+    static const char *const names[] = {"LYRICS", "SYNCEDLYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS"};
+    for (size_t i = 0; i < LEN(names); i++)
+        if (n == strlen(names[i]) && !strncasecmp(key, names[i], n)) return true;
+    return false;
 }
 
 /* ------------------------------------------------------------ loudness --- */
@@ -92,6 +126,8 @@ static void vorbis_comment(tags *t, const char *s, size_t n)
         char num[12] = {0};
         memcpy(num, eq + 1, MIN(vlen, sizeof num - 1));
         t->track = atoi(num);
+    } else if (is_lyrics_key(s, klen)) {
+        set_lyrics(t, eq + 1, vlen);
     } else {
         loudness_tag(&t->loud, s, klen, eq + 1, vlen);
     }
@@ -174,28 +210,81 @@ static char *id3_text(int encoding, const uint8_t *p, size_t n)
     }
 }
 
+/* Length of a terminated string and its terminator; n + 1 if it has none. */
+static size_t id3_string(int encoding, const uint8_t *p, size_t n)
+{
+    bool wide = encoding == 1 || encoding == 2;
+    size_t step = wide ? 2 : 1, i = 0;
+    while (i + step <= n && (p[i] || (wide && p[i + 1]))) i += step;
+    return i + step <= n ? i + step : n + 1;
+}
+
 /* TXXX: a description, a terminator and a value. */
 static void id3_user_text(tags *t, const uint8_t *p, size_t n)
 {
-    int enc = p[0];
-    bool wide = enc == 1 || enc == 2;
-    size_t step = wide ? 2 : 1, i = 1;
-    while (i + step <= n && (p[i] || (wide && p[i + 1]))) i += step;
-    if (i + step > n) return;
-    char *key = id3_text(enc, p + 1, i - 1), *val = id3_text(enc, p + i + step, n - i - step);
-    loudness_tag(&t->loud, key, strlen(key), val, strlen(val));
+    size_t k = id3_string(p[0], p + 1, n - 1);
+    if (k > n - 1) return;
+    char *key = id3_text(p[0], p + 1, k), *val = id3_text(p[0], p + 1 + k, MIN(n - 1 - k, t->want_lyrics ? MAX_LYRICS : MAX_TEXT));
+    if (is_lyrics_key(key, strlen(key))) set_lyrics(t, val, strlen(val));
+    else loudness_tag(&t->loud, key, strlen(key), val, strlen(val));
     free(key);
     free(val);
+}
+
+/* USLT: language, description and the text. */
+static void id3_plain_lyrics(tags *t, const uint8_t *p, size_t n)
+{
+    if (n < 5) return;
+    size_t k = 4 + id3_string(p[0], p + 4, n - 4);
+    if (k >= n) return;
+    char *s = id3_text(p[0], p + k, MIN(n - k, MAX_LYRICS * 2));
+    set_lyrics(t, s, strlen(s));
+    free(s);
+}
+
+/* SYLT: strings with times, either whole lines or syllables of which the
+ * first one of a line begins with a line feed. Turned into LRC. */
+static void id3_synced_lyrics(tags *t, const uint8_t *p, size_t n)
+{
+    if (n < 7 || p[4] != 2 || (p[5] != 1 && p[5] != 2)) return; /* milliseconds; lyrics or transcription */
+    int enc = p[0];
+    size_t head = 6 + id3_string(enc, p + 6, n - 6);
+    bool syllables = false;
+    buf out = {0};
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = head; i < n && out.n < MAX_LYRICS;) {
+            size_t len = id3_string(enc, p + i, n - i);
+            if (len + 4 > n - i) break;
+            uint32_t ms = be32(p + i + len);
+            char *s = id3_text(enc, p + i, len);
+            const char *word = s + strspn(s, "\r\n");
+            if (!pass) {
+                syllables |= word > s;
+            } else {
+                if (!syllables || word > s || !out.n)
+                    buf_printf(&out, "%s[%02u:%02u.%03u]", out.n ? "\n" : "", ms / 60000, ms / 1000 % 60, ms % 1000);
+                buf_add(&out, word, strcspn(word, "\r\n"));
+            }
+            free(s);
+            i += len + 4;
+        }
+    }
+    if (out.n) set_lyrics(t, out.p, out.n);
+    free(out.p);
 }
 
 static void id3_frame(tags *t, const char *id, const uint8_t *p, size_t n)
 {
     if (n < 2) return;
-    if (!strcmp(id, "TXX") || !strcmp(id, "TXXX")) {
-        id3_user_text(t, p, MIN(n, (size_t)MAX_TEXT));
+#define ID(v2, v3) (!strcmp(id, v2) || !strcmp(id, v3))
+    if (ID("TXX", "TXXX")) {
+        id3_user_text(t, p, n);
         return;
     }
-#define ID(v2, v3) (!strcmp(id, v2) || !strcmp(id, v3))
+    if (ID("ULT", "USLT") || ID("SLT", "SYLT")) {
+        if (t->want_lyrics) (id[0] == 'U' ? id3_plain_lyrics : id3_synced_lyrics)(t, p, n);
+        return;
+    }
     int which = ID("TT2", "TIT2") ? 1 : ID("TP1", "TPE1") ? 2 : ID("TAL", "TALB") ? 3 : ID("TRK", "TRCK") ? 4 : 0;
 #undef ID
     if (!which) return;
@@ -266,13 +355,20 @@ static void id3v1(tags *t, FILE *f)
     if (!t->track && !b[125]) t->track = b[126];
 }
 
+char *text_to_utf8(const uint8_t *s, size_t n)
+{
+    if (n >= 2 && ((s[0] == 0xff && s[1] == 0xfe) || (s[0] == 0xfe && s[1] == 0xff))) return utf16_to_utf8(s, n, false);
+    if (n >= 3 && !memcmp(s, "\xef\xbb\xbf", 3)) s += 3, n -= 3;
+    return latin1_to_utf8(s, n);
+}
+
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
 }
 
 /* MP3Gain and others store loudness in an APEv2 tag at the end of the file,
- * possibly followed by an ID3v1 tag. */
+ * possibly followed by an ID3v1 tag. It may also hold lyrics. */
 static void ape(tags *t, FILE *f)
 {
     uint8_t h[32];
@@ -290,7 +386,8 @@ static void ape(tags *t, FILE *f)
             const char *key = p + i + 8;
             size_t klen = strlen(key), at = i + 8 + klen + 1;
             if (at > n || len > n - at) break;
-            loudness_tag(&t->loud, key, klen, p + at, len);
+            if (is_lyrics_key(key, klen)) set_lyrics(t, p + at, len);
+            else loudness_tag(&t->loud, key, klen, p + at, len);
             i = at + len;
         }
         free(p);
@@ -337,15 +434,15 @@ static void read_mp3(const char *path, tags *t)
     if (fread(h, 1, 10, f) == 10 && !memcmp(h, "ID3", 3) && h[3] >= 2 && h[3] <= 4) {
         uint32_t n = syncsafe(h + 6);
         start = 10 + (long)n + (h[3] == 4 && (h[5] & 0x10) ? 10 : 0);
-        /* Text frames precede cover art in practice; 1 MiB is plenty. */
-        size_t want = MIN(n, 1u << 20);
+        /* Text frames precede cover art in practice, but lyrics may follow. */
+        size_t want = MIN(n, t->want_lyrics ? 32u << 20 : 1u << 20);
         uint8_t *p = xmalloc(want);
         size_t got = fread(p, 1, want, f);
         id3v2(t, p, got, h[3], h[5]);
         free(p);
     }
     if (!t->title || !t->artist) id3v1(t, f);
-    if (!t->loud.has_track && !t->loud.has_album) ape(t, f);
+    if ((!t->loud.has_track && !t->loud.has_album) || (t->want_lyrics && !t->lyrics)) ape(t, f);
 
     uint8_t b[8192];
     struct stat st;
@@ -426,9 +523,8 @@ static void read_wav(const char *path, tags *t)
     drwav_uninit(&w);
 }
 
-void tags_read(const char *path, tags *t)
+static void read_any(const char *path, tags *t)
 {
-    *t = (tags){0};
     switch (format_sniff(path)) {
     case FMT_MP3: read_mp3(path, t); break;
     case FMT_OPUS: read_opus(path, t); break;
@@ -438,4 +534,20 @@ void tags_read(const char *path, tags *t)
     case FMT_NONE: break;
     }
     if (!(t->duration > 0 && t->duration < 1e7f)) t->duration = 0;
+}
+
+void tags_read(const char *path, tags *t)
+{
+    *t = (tags){0};
+    read_any(path, t);
+}
+
+char *tags_lyrics(const char *path)
+{
+    tags t = {.want_lyrics = true};
+    read_any(path, &t);
+    char *s = t.lyrics;
+    t.lyrics = NULL;
+    tags_free(&t);
+    return s;
 }

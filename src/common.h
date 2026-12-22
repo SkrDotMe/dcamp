@@ -55,6 +55,7 @@ uint32_t cp_fold(uint32_t cp);
 bool str_contains_fold(const char *hay, const char *needle);
 /* Appends the case-folded form of s. */
 void str_fold(buf *b, const char *s);
+size_t str_hash(const char *s);
 /* Case-insensitive comparison in which "2" sorts before "10". */
 int natural_cmp(const char *a, const char *b);
 

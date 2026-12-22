@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "app.h"
+#include "stats.h"
 
 #define MIN_TWO_PANELS 76 /* narrower terminals show one panel at a time */
 #define FOOTER_ROWS 3
@@ -79,23 +80,26 @@ static void draw_entries(rect r, entries *e, view *v, const char *title, bool fo
     char info[64];
     int audio = 0, marked = 0;
     for (int i = 0; i < e->n; i++) {
-        audio += e->v[i].type != ENTRY_UP && e->v[i].type != ENTRY_DIR;
+        audio += e->v[i].type > ENTRY_AUTO;
         marked += e->v[i].marked;
     }
     if (marked) snprintf(info, sizeof info, "%d marked", marked);
-    else snprintf(info, sizeof info, "%d %s%s", audio, e == &A.files ? "file" : "list", audio == 1 ? "" : "s");
+    else if (e == &A.lists) snprintf(info, sizeof info, "%d lists", e->n);
+    else snprintf(info, sizeof info, "%d file%s", audio, audio == 1 ? "" : "s");
     panel(r, title, info, focused);
     view_scroll(v, in.h);
     for (int row = 0; row < in.h && v->top + row < v->n; row++) {
         const entry *n = &e->v[v->map[v->top + row]];
         bool cursor = v->top + row == v->cur;
-        color fg = n->marked ? TH.warn : n->type <= ENTRY_DIR ? TH.accent2 : n->type == ENTRY_LIST ? TH.accent : TH.fg;
+        color fg = n->marked ? TH.warn : n->type <= ENTRY_AUTO ? TH.accent2 : n->type == ENTRY_LIST ? TH.accent : TH.fg;
         style st = row_style(cursor, focused, fg);
         int y = in.y + row, x = in.x;
         scr_fill((rect){x, y, in.w, 1}, ' ', st);
         if (n->marked) scr_put(x, y, 0x2713, st);
-        uint32_t icon = n->type == ENTRY_UP ? 0x2190 : n->type == ENTRY_DIR ? 0x25b8 : n->type == ENTRY_LIST ? 0x2261 : 0x266a;
-        scr_put(x + 1, y, icon, (style){cursor && focused ? st.fg : n->type == ENTRY_AUDIO ? TH.dim : fg, st.bg, 0});
+        static const uint32_t icons[] = {
+            [ENTRY_UP] = 0x2190, [ENTRY_DIR] = 0x25b8, [ENTRY_AUTO] = 0x2605, [ENTRY_LIST] = 0x2261, [ENTRY_AUDIO] = 0x266a,
+        };
+        scr_put(x + 1, y, icons[n->type], (style){cursor && focused ? st.fg : n->type == ENTRY_AUDIO ? TH.dim : fg, st.bg, 0});
         char name[1024];
         snprintf(name, sizeof name, "%s%s", n->name, n->type == ENTRY_DIR ? "/" : "");
         scr_field(x + 3, y, in.w - 4, name, st);
@@ -147,10 +151,12 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
             track_label(k, label, sizeof label);
             scr_field(x, y, text_w - 1, label, st);
         }
+        int at = in.x + in.w - time_w - 1;
         if (k->duration > 0) {
             format_time(t, sizeof t, k->duration + 0.5);
-            scr_field_right(in.x + in.w - time_w - 1, y, time_w, t, sub);
+            scr_field_right(at, y, time_w, t, sub);
         }
+        if (stats_liked(k->path)) scr_put(at - 1, y, 0x2605, (style){TH.accent2, st.bg, 0});
     }
     scrollbar(r, v->top, in.h, v->n, focused);
     filter_badge(r, v);
@@ -184,6 +190,88 @@ static void draw_search(rect r, bool focused)
     else empty_text(inner(r), none, 3);
 }
 
+/* -------------------------------------------------------------- lyrics --- */
+
+/* Bytes of s that fit into w columns, broken at a space if possible. *next
+ * gets the start of the following row, NULL after the last one. */
+static size_t wrap(const char *s, int w, const char **next)
+{
+    const char *p = s, *space = NULL;
+    int used = 0;
+    while (*p) {
+        const char *q = p;
+        int n = cp_width(utf8_next(&q));
+        if (used + n > w) {
+            const char *end = space ? space : p > s ? p : q;
+            *next = end + strspn(end, " ");
+            if (!**next) *next = NULL;
+            return (size_t)(end - s);
+        }
+        if (*p == ' ' && p > s) space = p;
+        used += n;
+        p = q;
+    }
+    *next = NULL;
+    return (size_t)(p - s);
+}
+
+static int wrapped_rows(const char *s, int w)
+{
+    int n = 0;
+    for (const char *next; s; s = next, n++) wrap(s, w, &next);
+    return n;
+}
+
+static void draw_lyrics(rect r, bool focused)
+{
+    rect in = inner(r);
+    view *v = &A.lyrics_view;
+    const lyrics *l = &A.lyrics;
+    panel(r, "Lyrics", l->synced ? "in time with the music" : NULL, focused);
+    for (size_t i = 0; i < LEN(A.hit.lyric_rows); i++) A.hit.lyric_rows[i] = -1;
+    if (!l->n) {
+        static const char *const none[] = {"No lyrics for this track", "", "They come from the tags of the file or",
+                                           "from a .lrc file of the same name beside it"};
+        static const char *const wait[] = {"Looking for lyrics ..."};
+        static const char *const idle[] = {"Nothing playing"};
+        if (!A.current) empty_text(in, idle, 1);
+        else if (A.lyrics_ready) empty_text(in, none, 4);
+        else empty_text(in, wait, 1);
+        return;
+    }
+    /* Long lines take several rows; keep the line of the cursor in the middle. */
+    int w = MAX(in.w - 2, 1), total = 0, middle = 0;
+    v->cur = CLAMP(v->cur, 0, MAX(v->n - 1, 0));
+    for (int i = 0; i < v->n; i++) {
+        int rows = wrapped_rows(l->v[v->map[i]].text, w);
+        if (i == v->cur) middle = total + rows / 2;
+        total += rows;
+    }
+    int top = CLAMP(middle - in.h / 2, 0, MAX(total - in.h, 0)), row = -top;
+    bool browsing = focused && (!l->synced || A.lyrics_moved);
+    for (int i = 0; i < v->n && row < in.h; i++) {
+        int index = v->map[i], away = abs(index - A.lyrics_line);
+        bool sung = l->synced && index == A.lyrics_line;
+        color fg = !l->synced ? TH.fg : sung ? TH.accent : color_mix(TH.fg, TH.dim, CLAMP((float)away / 4.0f, 0.25f, 1.0f));
+        style st = row_style(browsing && i == v->cur, true, fg);
+        if (sung) st.attr |= ATTR_BOLD;
+        const char *s = l->v[index].text;
+        if (sung && !*s) s = "\xe2\x99\xaa";
+        for (const char *next; s; s = next, row++) {
+            size_t n = wrap(s, w, &next);
+            if (row < 0 || row >= in.h) continue;
+            char text[1024];
+            snprintf(text, sizeof text, "%.*s", (int)n, s);
+            int width = MIN(str_width(text), w);
+            scr_fill((rect){in.x, in.y + row, in.w, 1}, ' ', st);
+            scr_text(in.x + 1 + (w - width) / 2, in.y + row, width, text, st);
+            if (row < (int)LEN(A.hit.lyric_rows)) A.hit.lyric_rows[row] = i;
+        }
+    }
+    scrollbar(r, top, in.h, total, focused);
+    filter_badge(r, v);
+}
+
 static void draw_left(rect r)
 {
     bool focused = A.focus == FOCUS_LEFT;
@@ -198,12 +286,26 @@ static void draw_left(rect r)
         }
     } else if (A.left == LEFT_SEARCH) {
         draw_search(r, focused);
+    } else if (A.left == LEFT_LYRICS) {
+        draw_lyrics(r, focused);
     } else if (A.left == LEFT_PLAYLISTS) {
         draw_entries(r, &A.lists, &A.lists_view, "Playlists", focused);
-        if (!A.lists.n) {
-            static const char *const lines[] = {"No playlists yet", "", "N  create an empty one", "w  save the queue as one"};
+        if (A.lists.n == AUTO_COUNT - 1 && r.h >= 14) {
+            static const char *const lines[] = {"No playlists of your own yet", "", "N  create an empty one", "w  save the queue as one"};
             empty_text(inner(r), lines, 4);
         }
+    } else if (A.edit_auto) {
+        static const char *const empty[][2] = {
+            [AUTO_FAVOURITES] = {"No favourites yet", "Press * on a track to add it"},
+            [AUTO_MOST_PLAYED] = {"Nothing here yet", "A track counts when half of it has been heard"},
+            [AUTO_RECENT] = {"No music in the library", "Open its folder in the files (1) and press L"},
+        };
+        char title[64];
+        size_t done, total;
+        bool scanning = A.edit_auto == AUTO_RECENT && library_progress(&done, &total);
+        snprintf(title, sizeof title, "\xe2\x98\x85 %s", app_auto_name(A.edit_auto));
+        draw_tracks(r, &A.edit, &A.edit_view, title, scanning ? "scanning" : NULL, focused);
+        if (!A.edit.n && !scanning) empty_text(inner(r), empty[A.edit_auto], 2);
     } else {
         char title[512];
         snprintf(title, sizeof title, "\xe2\x89\xa1 %s", path_base(A.edit_path));
@@ -234,10 +336,10 @@ static void draw_header(int w)
     style bar = normal();
     int x = 1;
     x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
-    static const char *const tabs[] = {"Files", "Playlists", "Queue", "Visualizer", "Search"};
-    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4};
+    static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics"};
+    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5};
     int active = A.vis_full ? 3 : A.focus == FOCUS_QUEUE ? 2 : tab_of[A.left];
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < TABS; i++) {
         bool on = i == active;
         char t[32];
         snprintf(t, sizeof t, " %d %s ", i + 1, tabs[i]);
@@ -246,12 +348,22 @@ static void draw_header(int w)
         if (x + n < w) scr_text(x, 0, n, t, on ? (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD} : dim());
         x += n;
     }
-    char info[96];
+    /* From the least to the most important; drops what does not fit. */
+    char sleep[32] = "", eq[40] = "";
     size_t done, total;
     bool busy = worker_busy() || library_progress(&done, &total);
-    snprintf(info, sizeof info, "%s%s", busy ? "scanning \xc2\xb7 " : "", TH.name);
-    int n = str_width(info);
-    if (x + n + 3 < w) scr_text(w - n - 1, 0, n, info, dim());
+    int preset = eq_preset_of(&A.eq), minutes = app_sleep_minutes(), end = w - 1;
+    if (A.sleep_track) snprintf(sleep, sizeof sleep, "sleep after track");
+    else if (minutes) snprintf(sleep, sizeof sleep, "sleep %d min", minutes);
+    if (A.eq.on && preset) snprintf(eq, sizeof eq, "EQ %s", preset > 0 ? eq_preset_name(preset) : "custom");
+    const char *const parts[] = {sleep, busy ? "scanning" : "", eq, TH.name};
+    for (size_t i = 0; i < LEN(parts); i++) {
+        int n = str_width(parts[i]), gap = end < w - 1 ? 3 : 0;
+        if (!n || end - n - gap < x + 2) continue;
+        if (gap) scr_text(end - 2, 0, 1, "\xc2\xb7", dim());
+        end -= n + gap;
+        scr_text(end, 0, n, parts[i], i ? dim() : (style){TH.accent2, TH.bg, 0});
+    }
     (void)bar;
 }
 
@@ -286,6 +398,10 @@ static void draw_now_playing(int y, int w)
         int n = MIN(str_width(label), end - x);
         scr_field(x, y, n, label, (style){TH.fg, TH.bg, ATTR_BOLD});
         x += n;
+        if (stats_liked(t->path) && x + 2 < end) {
+            scr_put(x + 1, y, 0x2605, (style){TH.accent2, TH.bg, 0});
+            x += 2;
+        }
         snprintf(label, sizeof label, "%s%s%s%s", t->artist ? "  " : "", t->artist ? t->artist : "",
                  t->album ? " \xc2\xb7 " : "", t->album ? t->album : "");
         if (*label && x + 4 < end) scr_field(x, y, MIN(str_width(label), end - x), label, dim());
@@ -372,6 +488,8 @@ static void draw_last_row(int y, int w)
 {
     if (A.modal == MODAL_PROMPT) {
         draw_prompt(y, w);
+    } else if (A.modal == MODAL_EQ) {
+        draw_hints(y, w, "\xe2\x86\x90/\xe2\x86\x92 band|\xe2\x86\x91/\xe2\x86\x93 level|p/P preset|Space on/off|0 reset the band|Esc close");
     } else if (A.toast_until) {
         scr_field(1, y, w - 2, A.toast, (style){A.toast_error ? TH.warn : TH.fg, TH.bg, A.toast_error ? ATTR_BOLD : 0});
     } else if (A.vis_full) {
@@ -384,6 +502,12 @@ static void draw_last_row(int y, int w)
         draw_hints(y, w, "/ search|Enter play|a add|i next up|P to playlist|x mark|\xe2\x86\x90 files|? help|q quit");
     } else if (A.left == LEFT_PLAYLISTS) {
         draw_hints(y, w, "Enter play|\xe2\x86\x92 edit|a add to queue|N new|R rename|d delete|/ find|? help|q quit");
+    } else if (A.left == LEFT_LYRICS) {
+        draw_hints(y, w, A.lyrics.synced ? "\xe2\x86\x91/\xe2\x86\x93 look around|Enter play from here|Esc follow|/ find|\xe2\x86\x90 files|? help|q quit"
+                                         : "\xe2\x86\x91/\xe2\x86\x93 scroll|/ find|\xe2\x86\x90 files|? help|q quit");
+    } else if (A.edit_auto) {
+        draw_hints(y, w, A.edit_auto == AUTO_FAVOURITES ? "\xe2\x86\x90 back|Enter play|d remove|x mark|a add to queue|P to playlist|/ find|? help"
+                                                        : "\xe2\x86\x90 back|Enter play|* favourite|x mark|a add to queue|P to playlist|/ find|? help");
     } else {
         draw_hints(y, w, "\xe2\x86\x90 back|Enter play|d remove|J/K move|x mark|S sort|u undo|a add to queue|? help");
     }
@@ -418,6 +542,59 @@ static void draw_menu(void)
         scr_field(in.x + 2, in.y + i, in.w - 3, m->items.v[m->top + i], st);
     }
     scrollbar(r, m->top, in.h, n, true);
+}
+
+/* Sliders that grow from the 0 dB line in the middle. At the top of the
+ * screen, so that the visualizer below shows what they do. */
+static void draw_eq(void)
+{
+    int sw = term_width(), sh = term_height(), room = sh - FOOTER_ROWS - 1 - A.hit.vis.h * !A.vis_full;
+    int half = CLAMP((room - 6) / 2, 1, 6), col = CLAMP((sw - 8) / EQ_BANDS, 2, 6);
+    int preset = eq_preset_of(&A.eq);
+    char title[64];
+    snprintf(title, sizeof title, "Equalizer \xc2\xb7 %s", !A.eq.on ? "off" : preset < 0 ? "custom" : eq_preset_name(preset));
+    rect r = {MAX((sw - col * EQ_BANDS - 7) / 2, 0), 1, MIN(col * EQ_BANDS + 7, sw), half * 2 + 5};
+    scr_fill(r, ' ', normal());
+    scr_box(r, (style){TH.accent, TH.bg, 0}, title, accent());
+    rect s = {r.x + 5, r.y + 1, col * EQ_BANDS, half * 2 + 1};
+    A.hit.menu = s;
+    char text[16];
+    snprintf(text, sizeof text, "+%d", EQ_MAX_DB);
+    scr_field_right(r.x + 1, s.y, 3, text, dim());
+    scr_field_right(r.x + 1, s.y + half, 3, "0", dim());
+    snprintf(text, sizeof text, "-%d", EQ_MAX_DB);
+    scr_field_right(r.x + 1, s.y + s.h - 1, 3, text, dim());
+    for (int i = 0; i < s.w; i++) scr_put(s.x + i, s.y + half, 0x2500, (style){TH.border, TH.bg, 0});
+    for (int b = 0; b < EQ_BANDS; b++) {
+        int db = A.eq.db[b], x = s.x + b * col, bar = MAX(col - 2, 1), left = x + (col - bar) / 2;
+        bool on = b == A.eq_band;
+        color c = !A.eq.on ? TH.dim : on ? TH.accent : TH.accent2;
+        int eighths = abs(db) * half * 8 / EQ_MAX_DB;
+        for (int i = 0; i < half; i++) {
+            int fill = CLAMP(eighths - i * 8, 0, 8);
+            if (!fill) break;
+            /* Partial blocks only grow upwards: reversed ones hang down. */
+            bool flip = db < 0 && fill < 8;
+            style st = {c, TH.bg, flip ? ATTR_REVERSE : 0};
+            for (int k = 0; k < bar; k++)
+                scr_put(left + k, s.y + half + (db > 0 ? -1 - i : 1 + i), 0x2580u + (uint32_t)(flip ? 8 - fill : fill), st);
+        }
+        for (int k = 0; k < bar; k++) scr_put(left + k, s.y + half, 0x2501, (style){c, TH.bg, 0});
+        style label = on ? (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD} : dim();
+        if (eq_hz[b] < 1000) snprintf(text, sizeof text, "%d", eq_hz[b]);
+        else snprintf(text, sizeof text, "%dk", eq_hz[b] / 1000);
+        if (col < 4) { /* no room for all numbers */
+            if (on) scr_text(s.x + scr_text(s.x, s.y + s.h, s.w, text, label) + 1, s.y + s.h, s.w, "Hz", dim());
+            snprintf(text, sizeof text, "%+d dB", db);
+            if (on) scr_text(s.x, s.y + s.h + 1, s.w, text, accent());
+            continue;
+        }
+        int n = MIN((int)strlen(text), col);
+        scr_text(x + (col - n) / 2, s.y + s.h, n, text, label);
+        snprintf(text, sizeof text, db ? "%+d" : "0", db);
+        n = MIN((int)strlen(text), col);
+        scr_text(x + (col - n) / 2, s.y + s.h + 1, n, text, on ? accent() : dim());
+    }
 }
 
 static void draw_help(void)
@@ -482,5 +659,6 @@ void draw_all(float dt)
     draw_last_row(h - 1, w);
     if (A.modal == MODAL_MENU) draw_menu();
     if (A.modal == MODAL_HELP) draw_help();
+    if (A.modal == MODAL_EQ) draw_eq();
     scr_flush();
 }

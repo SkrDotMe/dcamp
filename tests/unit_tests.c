@@ -1,4 +1,5 @@
 /* Unit tests for the parts that work without a terminal or a sound card. */
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,10 +9,13 @@
 
 #include "common.h"
 #include "dbus.h"
+#include "eq.h"
 #include "fft.h"
 #include "library.h"
+#include "lyrics.h"
 #include "player.h"
 #include "playlist.h"
+#include "stats.h"
 #include "tags.h"
 
 static int checks, failures;
@@ -283,6 +287,178 @@ static void test_loudness(void)
     free(path);
 }
 
+/* Gain in dB that the filter really applies to a sine. */
+static float measure(const eq_filter *f, float hz, uint32_t rate)
+{
+    static float x[2 * 16384];
+    eq_state s = {0};
+    double in = 0, out = 0;
+    for (int i = 0; i < 16384; i++) x[i * 2] = x[i * 2 + 1] = 0.5f * sinf(6.2831853f * hz * (float)i / (float)rate);
+    for (int i = 8192; i < 16384; i++) in += (double)x[i * 2] * x[i * 2];
+    for (int i = 0; i < 16384; i += 1000) eq_run(f, &s, x + i * 2, (size_t)MIN(1000, 16384 - i));
+    for (int i = 8192; i < 16384; i++) out += (double)x[i * 2 + 1] * x[i * 2 + 1];
+    return (float)(10 * log10(out / in));
+}
+
+static void test_equalizer(void)
+{
+    eq_settings s = {.on = true};
+    eq_filter f, flat;
+    eq_design(&flat, &s, 48000);
+    CHECK(!flat.active && flat.preamp == 1);
+    CHECK(eq_preset_of(&s) == 0 && eq_preset_find("bass") > 0 && eq_preset_find("nonsense") < 0);
+    s.db[5] = -12; /* 1 kHz */
+    eq_design(&f, &s, 48000);
+    CHECK(near(eq_response(&f, 1000, 48000), -12) && f.preamp == 1);
+    CHECK(fabsf(measure(&f, 1000, 48000) + 12) < 0.05f && fabsf(measure(&f, 60, 48000)) < 0.1f);
+
+    /* No preset may amplify any frequency, or loud music would clip. */
+    static const uint32_t rates[] = {8000, 44100, 48000, 192000};
+    for (int p = 0; p < eq_preset_count(); p++)
+        for (size_t r = 0; r < LEN(rates); r++) {
+            eq_preset_apply(&s, p);
+            CHECK(eq_preset_of(&s) == p);
+            eq_design(&f, &s, rates[r]);
+            float top = -100;
+            for (float hz = 20; hz < (float)rates[r] * 0.49f; hz *= 1.01f) top = MAX(top, eq_response(&f, hz, rates[r]));
+            if (top > 0.1f || top < -0.2f) printf("  %s at %u Hz: %.2f dB\n", eq_preset_name(p), rates[r], top);
+            CHECK(top < 0.1f && top > -0.2f);
+        }
+
+    /* A change must not make the signal jump. */
+    static float x[2 * 4096];
+    eq_state st = {0};
+    for (int i = 0; i < 4096; i++) x[i * 2] = x[i * 2 + 1] = 0.5f * sinf(6.2831853f * 200 * (float)i / 48000);
+    eq_preset_apply(&s, eq_preset_find("Bass"));
+    eq_design(&f, &s, 48000);
+    eq_run(&flat, &st, x, 2048);
+    eq_run_change(&flat, &f, &st, x + 4096, 2048);
+    float jump = 0;
+    for (int i = 1; i < 4096; i++) jump = MAX(jump, fabsf(x[i * 2] - x[i * 2 - 2]));
+    CHECK(jump < 0.02f); /* the sine itself moves by 0.013 */
+}
+
+static void check_lyrics(const char *text, const char *want, bool synced)
+{
+    lyrics l;
+    buf b = {0};
+    lyrics_parse(&l, text);
+    for (int i = 0; i < l.n; i++) {
+        if (l.synced) buf_printf(&b, "%.2f ", l.v[i].time);
+        buf_printf(&b, "%s|", l.v[i].text);
+    }
+    if (strcmp(b.p ? b.p : "", want)) printf("  got  %s\n  want %s\n", b.p ? b.p : "", want);
+    CHECK(!strcmp(b.p ? b.p : "", want) && l.synced == synced);
+    free(b.p);
+    lyrics_free(&l);
+}
+
+static void test_lyrics(void)
+{
+    check_lyrics("[ar:Someone]\n[ti:Song]\n[00:12.50]First\r\n[00:10]Intro\r\n[01:02:25] Third \n", "10.00 Intro|12.50 First|62.25 Third|", true);
+    check_lyrics("[00:05.00][00:15.00]Chorus\n[00:10.00]\n[offset:500]\nno time\n", "4.50 Chorus|9.50 |14.50 Chorus|", true);
+    check_lyrics("[00:01.00]<00:01.00>Word <00:01.50>by <00:02.00>word\n", "1.00 Word by word|", true);
+    check_lyrics("[00:01]a\n[00:01]b\n[00:01]c\n[00:01]d\n", "1.00 a|1.00 b|1.00 c|1.00 d|", true);
+    check_lyrics("\n\n[Verse 1: Someone]\nLa la\n\nLa <3\n\n", "[Verse 1: Someone]|La la||La <3|", false);
+    check_lyrics("", "", false);
+    check_lyrics("[", "[|", false);
+    check_lyrics("[00:", "[00:|", false);
+    check_lyrics("[99999:00]x\n[1:2:3:4]y", "[99999:00]x|[1:2:3:4]y|", false);
+
+    lyrics l;
+    lyrics_parse(&l, "[00:01.00]a\n[00:02.00]b\n[00:02.00]c\n[00:04.00]d");
+    CHECK(lyrics_at(&l, 0) == -1 && lyrics_at(&l, 1) == 0 && lyrics_at(&l, 3) == 2 && lyrics_at(&l, 99) == 3);
+    lyrics_free(&l);
+
+    /* Where they come from: tags first, then a file beside the music. */
+    char *mp3 = path_join(dir, "song.mp3"), *lrc = path_join(dir, "song.lrc"), *txt = path_join(dir, "song.txt");
+    buf frames = {0}, none = {0};
+    write_mp3(mp3, &none, &none);
+    CHECK(!lyrics_load(&l, mp3));
+    write_file(txt, "Plain", 5);
+    CHECK(lyrics_load(&l, mp3) && !l.synced && !strcmp(l.v[0].text, "Plain"));
+    lyrics_free(&l);
+    id3_text(&frames, "USLT", "\0engabout\0One\nTwo", 17);
+    write_mp3(mp3, &frames, &none);
+    CHECK(lyrics_load(&l, mp3) && !l.synced && l.n == 2 && !strcmp(l.v[1].text, "Two"));
+    lyrics_free(&l);
+    /* Syllables; the times are 1000, 1500 and 2000 ms. */
+    id3_text(&frames, "SYLT", "\0eng\2\1\0\nHel\0\0\0\3\xe8lo\0\0\0\5\xdc\nyou\0\0\0\7\xd0", 32);
+    write_mp3(mp3, &frames, &none);
+    CHECK(lyrics_load(&l, mp3) && l.synced && l.n == 2 && !strcmp(l.v[0].text, "Hello") && l.v[1].time == 2);
+    lyrics_free(&l);
+    write_file(lrc, "\xff\xfe[\0" "0\0:\0" "1\0]\0\xe4\0", 14); /* UTF-16 */
+    CHECK(lyrics_load(&l, mp3) && l.synced && l.n == 1 && !strcmp(l.v[0].text, "\xc3\xa4"));
+    lyrics_free(&l);
+    tags t;
+    tags_read(mp3, &t);
+    CHECK(!t.lyrics); /* not wasted on ordinary reading */
+    tags_free(&t);
+    unlink(mp3), unlink(lrc), unlink(txt);
+    free(mp3), free(lrc), free(txt), free(frames.p);
+}
+
+static void expect_auto(void (*list)(tracklist *), const char *want)
+{
+    tracklist l = {0};
+    list(&l);
+    char got[64];
+    names(&l, got);
+    if (strcmp(got, want)) printf("  got '%s', want '%s'\n", got, want);
+    CHECK(!strcmp(got, want));
+    tl_free(&l);
+}
+static void most_played(tracklist *l) { stats_most_played(l, 3); }
+
+static void test_stats(void)
+{
+    char *file = path_join(dir, "state/history"), *sub = path_join(dir, "state"), *p[5];
+    for (int i = 0; i < 5; i++) {
+        char name[2] = {(char)('a' + i), 0};
+        p[i] = path_join(dir, name);
+        if (i < 4) write_file(p[i], "", 0); /* the last one does not exist */
+    }
+    stats_init(file);
+    expect_auto(most_played, "");
+    for (int i = 0; i < 5; i++)
+        for (int k = 0; k < i + 1; k++) stats_add_play(p[i]);
+    stats_like(p[2], true), stats_like(p[0], true), stats_like(p[1], true);
+    stats_like(p[1], false);
+    expect_auto(most_played, "dcb");
+    expect_auto(stats_favourites, "ac");
+    stats_free();
+
+    /* A line that was cut off by a crash is dropped and the rest survives. */
+    size_t n;
+    char *text = read_file(file, 1 << 20, &n);
+    buf b = {0};
+    buf_add(&b, text, n);
+    buf_str(&b, "77\t1");
+    write_file(file, b.p, b.n);
+    stats_init(file);
+    CHECK(stats_plays(p[3]) == 4 && stats_plays("/none") == 0 && stats_liked(p[0]) && !stats_liked(p[1]));
+    for (int i = 0; i < 1000; i++) stats_add_play(p[0]);
+    stats_free();
+    stats_init(file); /* compacts */
+    CHECK(stats_plays(p[0]) == 1001);
+    for (int i = 0; i < 2000; i++) { /* the table grows */
+        char name[32];
+        snprintf(name, sizeof name, "/x/%d", i);
+        stats_like(name, true);
+    }
+    CHECK(stats_liked("/x/0") && stats_liked("/x/1999") && !stats_liked("/x/2000") && stats_plays(p[0]) == 1001);
+    stats_free();
+    free(text);
+    free(b.p);
+    text = read_file(file, 1 << 20, &n);
+    CHECK(n < 60000 + 2000 * 40 && strstr(text, "1001\t"));
+    free(text);
+    unlink(file);
+    rmdir(sub);
+    for (int i = 0; i < 5; i++) unlink(p[i]), free(p[i]);
+    free(file), free(sub);
+}
+
 static void test_dbus(void)
 {
     buf body = {0}, out = {0};
@@ -368,6 +544,20 @@ static void test_library(void)
     tl_free(&l);
     library_shutdown();
 
+    /* What appears after the first scan is new, however old the file is. */
+    struct timespec old[2] = {{1000, 0}, {1000, 0}};
+    char *late = make_wav("music/Late.wav", 8000, 8000);
+    utimensat(AT_FDCWD, late, old, 0);
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    library_recent(&l, 2);
+    CHECK(l.n == 2 && !strcmp(path_base(l.v[0]->path), "Late.wav"));
+    tl_free(&l);
+    library_shutdown();
+    unlink(late);
+    free(late);
+
     /* The second time the index comes from the cache; changes are noticed. */
     char *c = make_wav("music/Third.wav", 8000, 24000);
     unlink(a);
@@ -388,7 +578,7 @@ static void test_library(void)
 
     char *file = path_join(cache, APP_NAME "/library"), *cdir = path_join(cache, APP_NAME);
     CHECK(access(file, R_OK) == 0);
-    write_file(file, "dcamp-library-1\0/x\0" "1", 20); /* cut off */
+    write_file(file, "dcamp-library-2\0/x\0" "1", 20); /* cut off */
     library_init();
     library_scan(music);
     CHECK(scan_done() && search("", name, sizeof name) == 2);
@@ -406,6 +596,80 @@ static bool wait_for(uint32_t id, player_state state, double pos, int ms)
         if (!s.busy && s.state == state && s.id == id && s.position >= pos) return true;
     }
     return false;
+}
+
+/* A WAV file with a constant level and optionally an album. */
+static char *make_level(const char *name, float level, unsigned frames, const char *album)
+{
+    buf b = {0};
+    unsigned info = album ? 4 + 8 + 8 : 0; /* albums have 8 characters here */
+    buf_str(&b, "RIFF");
+    put32(&b, 36 + frames * 4 + (info ? info + 8 : 0));
+    buf_str(&b, "WAVEfmt ");
+    put32(&b, 16), put16(&b, 1), put16(&b, 2), put32(&b, 48000), put32(&b, 48000 * 4), put16(&b, 4), put16(&b, 16);
+    if (album) buf_str(&b, "LIST"), put32(&b, info), buf_str(&b, "INFOIPRD"), put32(&b, 8), buf_add(&b, album, 8);
+    buf_str(&b, "data");
+    put32(&b, frames * 4);
+    for (unsigned i = 0; i < frames * 2; i++) put16(&b, (unsigned)(level * 32767));
+    char *path = path_join(dir, name);
+    CHECK(write_file(path, b.p, b.n));
+    free(b.p);
+    return path;
+}
+
+/* The level that is heard right now. */
+static float heard(void)
+{
+    float x[2];
+    player_tap(x, 1);
+    return x[0];
+}
+
+static void test_crossfade(void)
+{
+    char *a = make_level("a.wav", 0.2f, 48000 * 3, NULL), *b = make_level("b.wav", 0.6f, 48000 * 3, NULL),
+         *c = make_level("c.wav", 0.2f, 48000 * 2, "Album 1"), *d = make_level("d.wav", 0.6f, 48000 * 2, "Album 1");
+    player_status s;
+    CHECK(player_init(true));
+    player_set_crossfade(1);
+
+    /* The new track starts one second early and rises steadily. */
+    player_play(a, 1, 1.5, false);
+    player_set_next(b, 2);
+    CHECK(wait_for(1, PLAYER_PLAYING, 1.7, 1500) && fabsf(heard() - 0.2f) < 0.01f);
+    CHECK(wait_for(2, PLAYER_PLAYING, 0.02, 1500));
+    player_get_status(&s);
+    float early = heard();
+    CHECK(s.position < 0.3 && early > 0.19f && early < 0.45f);
+    CHECK(wait_for(2, PLAYER_PLAYING, 0.45, 1000));
+    float middle = heard();
+    CHECK(middle > early && middle > 0.5f && middle < 0.65f); /* (0.2 + 0.6) * 0.7071 */
+    CHECK(wait_for(2, PLAYER_PLAYING, 1.2, 1500) && fabsf(heard() - 0.6f) < 0.01f);
+
+    /* A fade that is already in the buffer can be taken back: the old track
+     * goes on, and another one follows. */
+    player_play(a, 3, 0, false);
+    player_set_next(b, 4);
+    CHECK(wait_for(3, PLAYER_PLAYING, 0.3, 1500));
+    player_set_next(NULL, 0);
+    CHECK(wait_for(3, PLAYER_PLAYING, 2.6, 4000) && fabsf(heard() - 0.2f) < 0.01f);
+    CHECK(wait_for(0, PLAYER_STOPPED, 0, 2000));
+
+    /* Seeking back out of a fade. */
+    player_play(a, 5, 1.7, false);
+    player_set_next(b, 6);
+    CHECK(wait_for(6, PLAYER_PLAYING, 0.2, 2000));
+    player_seek(1.5);
+    CHECK(wait_for(6, PLAYER_PLAYING, 1.6, 1000) && fabsf(heard() - 0.6f) < 0.01f);
+
+    /* An album stays gapless. */
+    player_play(c, 7, 0.8, false);
+    player_set_next(d, 8);
+    CHECK(wait_for(7, PLAYER_PLAYING, 1.7, 2000) && fabsf(heard() - 0.2f) < 0.01f);
+    CHECK(wait_for(8, PLAYER_PLAYING, 0.05, 1000) && fabsf(heard() - 0.6f) < 0.01f);
+    player_shutdown();
+    unlink(a), unlink(b), unlink(c), unlink(d);
+    free(a), free(b), free(c), free(d);
 }
 
 static void test_player(void)
@@ -460,6 +724,17 @@ static void test_player(void)
     CHECK(player_take_error(&id, msg, sizeof msg) && id == 6);
     CHECK(wait_for(0, PLAYER_STOPPED, 0, 100));
 
+    /* The equalizer acts at once, on audio that has long been decoded. */
+    char *level = make_level("level.wav", 0.5f, 48000 * 3, NULL);
+    player_play(level, 10, 0, false);
+    CHECK(wait_for(10, PLAYER_PLAYING, 0.3, 1000) && fabsf(heard() - 0.5f) < 0.01f);
+    eq_settings boost = {.on = true, .db = {[5] = 12}}; /* makes room by 12 dB */
+    player_set_eq(&boost);
+    usleep(300000);
+    CHECK(fabsf(heard() - 0.5f * 0.2512f) < 0.01f);
+    unlink(level);
+    free(level);
+
     player_play(c, 7, 12, true);
     CHECK(wait_for(7, PLAYER_PAUSED, 12, 1000));
     for (int i = 0; i < 200; i++) { /* hammer the command interface */
@@ -468,6 +743,9 @@ static void test_player(void)
         if (i % 5 == 0) player_set_next(i % 2 ? b : NULL, 9);
         if (i % 11 == 0) player_set_paused(i % 2);
         if (i % 13 == 0) player_set_gain_mode((gain_mode)(i % 3));
+        if (i % 17 == 0) player_set_crossfade(i % 3);
+        eq_settings eq = {.on = i % 4, .db = {[3] = (int8_t)(i % 12)}};
+        player_set_eq(&eq);
         static float tap[FFT_SIZE * 2];
         player_tap(tap, FFT_SIZE);
         usleep(2000);
@@ -487,9 +765,13 @@ int main(void)
     test_playlist_files();
     test_fft();
     test_loudness();
+    test_equalizer();
+    test_lyrics();
+    test_stats();
     test_dbus();
     test_library();
     test_player();
+    test_crossfade();
     rmdir(dir);
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;

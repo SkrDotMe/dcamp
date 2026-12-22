@@ -6,8 +6,8 @@
 |----------------|-----------------------------------------------|---------------------------|
 | UI (main)      | input, all application state, drawing         | `poll()`                  |
 | Decoder        | opens files, decodes, owns the sound device   | condition variable        |
-| Audio callback | copies samples from the ring buffer           | never                     |
-| Worker         | walks folders, reads tags                     | condition variable        |
+| Audio callback | equalizes and copies samples from the ring buffer | never                 |
+| Worker         | walks folders, reads tags and lyrics          | condition variable        |
 | Library        | keeps the search index up to date             | condition variable        |
 
 The UI thread talks to the others through short critical sections and is woken
@@ -28,8 +28,11 @@ same global CRC table. All threads write identical values, so it is harmless.
 | `theme.c`           | built-in and user themes, colour interpolation                     |
 | `vis.c`, `fft.c`    | visualizers and the spectrum analysis behind them                  |
 | `player.c`          | ring buffer, decoder thread, sound device                          |
+| `eq.c`              | equalizer: presets, filter design and processing                   |
 | `decoder.c`         | one interface over the bundled decoders                            |
 | `tags.c`            | ID3, Vorbis comments and durations, without decoding audio         |
+| `lyrics.c`          | finds lyrics and parses LRC                                        |
+| `stats.c`           | play counts and favourites                                         |
 | `playlist.c`        | reference-counted tracks, list editing, undo, M3U                  |
 | `worker.c`          | background jobs                                                    |
 | `library.c`         | index of the music library, its cache and the search               |
@@ -49,6 +52,10 @@ is the counter modulo the size.
 - **Gapless transitions** need no special case: the next file continues at the
   same write position. A list of segments maps buffer positions to tracks, so
   the interface changes exactly when the new track becomes audible.
+- **Crossfades** are mixed by the decoder. Close to the end of a track its decoder
+  becomes the "tail", the next track starts a new segment, and both are added with
+  equal power. If the user picks another successor in the meantime, the write
+  position moves back to where the fade began and the old decoder seeks there.
 - **Efficient sleeping:** the decoder refills the buffer when it is half empty
   and sleeps for the computed time in between, about every two seconds.
 - **Pausing** fades out and, after 1.5 seconds, closes the device. A paused
@@ -67,6 +74,36 @@ scale. The decoder applies it before the samples enter the ring buffer, so
 neighbouring tracks can differ without a step at the wrong moment. Changing the
 mode decodes again from the current position.
 
+## Equalizer
+
+Ten peaking filters run in the callback, not in the decoder, so a change is heard
+within one period although seconds of audio are already decoded. The callback
+filters the samples in place, just ahead of the read position. That way the
+visualizer sees the result without knowing about the equalizer.
+
+`eq_design()` runs on the thread that makes the change. Finished filters reach the
+callback through three slots whose indexes are exchanged atomically, so neither
+side ever waits. For 512 frames the old and the new filter are cross-faded. The
+whole curve is lowered until its highest point is at 0 dB, which rules out
+clipping. Bands at 0 dB cost nothing.
+
+## Lyrics
+
+The worker thread looks for lyrics only while they are visible. Every source is
+turned into LRC or plain text first, including the binary `SYLT` frames of ID3, so
+one parser is enough. The event loop wakes up when the next line begins.
+
+## Listening history
+
+`stats.c` keeps a hash table in memory and appends one line per change to
+`~/.local/state/dcamp/history`; the last line of a file counts. Nothing is lost in
+a crash, and no large file is written while music plays. Loading removes outdated
+lines once they outnumber the others.
+
+"Recently added" comes from the library index. It stores when a scan first saw a
+file. For the first scan of a folder, when everything is new, the modification time
+is used instead.
+
 ## Library
 
 The library thread walks the folder, compares the size and modification time of
@@ -76,7 +113,8 @@ thread without holding a lock. Each song has one case-folded string of all its
 fields, and a query matches when every word occurs in it. The index is stored in
 `~/.cache/dcamp/library` and can be deleted at any time.
 
-Scanning starts when the search is opened, not at program start.
+Scanning starts when the search or "Recently added" is opened, not at program
+start.
 
 ## Control from outside
 

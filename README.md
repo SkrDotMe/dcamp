@@ -7,11 +7,17 @@ source, so there is nothing to install besides the program itself.
 ![Main view: folders, play queue and spectrum, Midnight theme](docs/screenshots/main.png)
 
 - **Formats:** MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF
-- **Gapless playback** between tracks with the same sample rate
+- **Gapless playback** between tracks with the same sample rate, and an optional
+  crossfade that leaves albums alone
+- **Ten-band equalizer** with presets; changes are heard and seen at once
+- **Lyrics** in time with the music, from `.lrc` files or tags
 - **File browser, play queue and playlists** side by side, with marking,
   moving, sorting, filtering and 50 levels of undo
 - **Search over the whole music library** while you type; 30 000 songs take
   a few milliseconds
+- **Favourites, most played and recently added** as playlists that make
+  themselves
+- **Sleep timer** that fades the music out
 - **Even loudness** from ReplayGain and R128 tags, by album or by track
 - **Media keys and desktop controls** through MPRIS, and control from scripts
   with commands such as `dcamp --next`
@@ -73,7 +79,11 @@ Press `?` in the program for all keys. The most important ones:
 | `+` `-` `m`     | volume, mute                                                |
 | `s` `r`         | shuffle, repeat                                             |
 | `1` `2` `3` `4` | files, playlists, queue, visualizer; `Tab` switches panels  |
-| `5`             | search the music library                                    |
+| `5` `6`         | search the music library, show the lyrics                   |
+| `*`             | add to the favourites, or remove from them                  |
+| `e` `E`         | equalizer, turn it on or off                                |
+| `X`             | crossfade                                                   |
+| `z`             | sleep timer                                                 |
 | `M`             | even out loudness by album, by track, or not at all         |
 | `t`             | choose a theme                                              |
 | `v` `f` `b`     | visualizer style, full screen, show or hide the panel       |
@@ -90,7 +100,33 @@ duplicates, `u` and `U` undo and redo. `w` saves the queue as a playlist.
 
 **In the list of playlists,** `Enter` plays one and the right arrow opens it for
 editing. Changes are saved immediately. `N`, `R` and `d` create, rename and
-delete.
+delete. The three lists with a star make themselves: your favourites, the 200
+most played tracks and the 200 that were added to the library last. A track counts
+as played when half of it, or four minutes, has been heard.
+
+### Equalizer
+
+`e` opens ten sliders from 31 Hz to 16 kHz. The left and right arrows choose a
+band, up and down change it by up to 12 dB, and `p` steps through presets such as
+Bass, Speech and Headphones. `Space` turns the equalizer off and on for comparison.
+The spectrum below shows the effect immediately.
+
+Raising a band lowers everything else by the same amount, so that loud music
+never distorts. Turn up the volume to make up for it.
+
+### Lyrics
+
+`6` shows the lyrics of the current track. They come from a file with the same
+name and the ending `.lrc` beside the music, from the tags of the file, or from a
+`.txt` file. If they contain times, the line that is being sung is highlighted and
+stays in the middle. Scroll with the arrow keys and press `Enter` to continue the
+music from another line. dcamp never downloads lyrics.
+
+### Crossfade
+
+`X` lets tracks overlap by 2 to 12 seconds. Consecutive tracks of an album are still
+joined without a gap, because they often flow into each other; the album and track
+number tags decide. Tracks with different sample rates do not overlap.
 
 ### Searching the library
 
@@ -113,6 +149,7 @@ dcamp --toggle                 # also --play, --pause, --stop, --quit
 dcamp --next                   # or --prev
 dcamp --seek +30               # or a time such as 1:30
 dcamp --volume -5              # or a level such as 60
+dcamp --sleep 30               # minutes, or: track, off
 dcamp --add ~/Music/Album      # to the end of the queue
 dcamp --status                 # key=value lines: state, title, artist, ...
 ```
@@ -125,7 +162,7 @@ work without any setup, and so does `playerctl`.
 | Path                                   | Content                                      |
 |----------------------------------------|----------------------------------------------|
 | `~/.local/share/dcamp/playlists/`      | playlists as ordinary `.m3u8` files          |
-| `~/.local/state/dcamp/`                | settings, queue and position, saved on exit  |
+| `~/.local/state/dcamp/`                | settings, queue and position, saved on exit; play counts and favourites |
 | `~/.cache/dcamp/library`               | search index, can be deleted at any time     |
 | `~/.config/dcamp/themes/*.theme`       | your own themes                              |
 
@@ -162,6 +199,8 @@ gradient3    = #f0e08a
   rates, the sound device is reopened between them, which causes a short pause.
 - Loudness is evened out only for files that carry ReplayGain or R128 tags. The
   player does not write them; tools such as `rsgain` do.
+- Play counts and favourites belong to a file path. They do not follow a file that
+  is moved or renamed.
 - Multichannel files are mixed down to stereo.
 - Run-time SIMD selection (SSE4.1, AVX2) is built in for x86-64. Other
   processors use the portable C code.

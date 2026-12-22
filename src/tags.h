@@ -1,5 +1,5 @@
-/* Title, artist, album, track number, duration and loudness without decoding
- * audio. */
+/* Title, artist, album, track number, duration, loudness and lyrics without
+ * decoding audio. */
 #ifndef TAGS_H
 #define TAGS_H
 
@@ -25,9 +25,20 @@ typedef struct {
     float duration;               /* seconds, 0 if unknown */
     loudness loud;
     bool playable;                /* false if the file is no supported audio */
+
+    /* Only used by tags_lyrics; keeping them for every file would be a waste. */
+    bool want_lyrics, lyrics_synced;
+    char *lyrics;
 } tags;
 
 void tags_read(const char *path, tags *t);
 void tags_free(tags *t);
+
+/* The lyrics stored in a file as LRC or plain text; owned, NULL if absent. */
+char *tags_lyrics(const char *path);
+
+/* Converts text of unknown encoding: UTF-8, UTF-16 with a byte order mark, or
+ * else Latin-1. */
+char *text_to_utf8(const uint8_t *s, size_t n);
 
 #endif

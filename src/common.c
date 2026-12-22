@@ -257,6 +257,13 @@ bool str_contains_fold(const char *hay, const char *needle)
     return false;
 }
 
+size_t str_hash(const char *s)
+{
+    uint64_t h = 14695981039346656037u; /* FNV-1a */
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211u;
+    return (size_t)(h ^ h >> 32);
+}
+
 int natural_cmp(const char *a, const char *b)
 {
     const char *a0 = a, *b0 = b;

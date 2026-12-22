@@ -5,13 +5,15 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tags.h"
 #include "worker.h"
 
-#define CACHE_MAGIC "dcamp-library-1"
-#define CACHE_FIELDS 9
+#define CACHE_MAGIC "dcamp-library-2"
+#define CACHE_FIELDS 10
+#define TOGETHER_NS ((int64_t)3600 * 1000000000) /* files added within an hour belong together */
 #define CACHE_MAX ((size_t)512 << 20)
 #define PUBLISH_NS 1000000000u /* how often a running scan shows its progress */
 
@@ -23,6 +25,7 @@ typedef struct {
     int number;
     float duration;
     int64_t mtime, size; /* to notice changes */
+    int64_t added;       /* when a scan found it, or mtime if it was the first */
     bool tagged;         /* false: waits for its tags */
     bool playable;
 } song;
@@ -50,6 +53,7 @@ static struct {
     /* library thread */
     catalog known; /* from the cache or the last scan */
     char *root;    /* that `known` was prepared for */
+    bool complete; /* `known` covers all of it, so other files are new */
 } L;
 
 /* --------------------------------------------------------------- songs --- */
@@ -130,9 +134,11 @@ static char *cache_path(void)
     return p;
 }
 
-/* The file is a sequence of NUL-terminated strings, CACHE_FIELDS per song. */
+/* The file is a sequence of NUL-terminated strings: the magic, the folder if
+ * it has been scanned completely, and CACHE_FIELDS per song. */
 static void cache_load(catalog *c)
 {
+    L.complete = false;
     size_t len = 0, cap = 0;
     char *path = cache_path(), *text = read_file(path, CACHE_MAX, &len);
     free(path);
@@ -140,6 +146,8 @@ static void cache_load(catalog *c)
     const char *p = text, *end = text + len;
     if (len > sizeof CACHE_MAGIC && !strcmp(p, CACHE_MAGIC)) {
         p += sizeof CACHE_MAGIC;
+        L.complete = !strcmp(p, L.root); /* the buffer ends with a NUL */
+        p = MIN(p + strlen(p) + 1, end);
         for (;;) {
             const char *f[CACHE_FIELDS];
             int k = 0;
@@ -160,6 +168,7 @@ static void cache_load(catalog *c)
             if (*f[6]) s->title = xstrdup(f[6]);
             if (*f[7]) s->artist = xstrdup(f[7]);
             if (*f[8]) s->album = xstrdup(f[8]);
+            s->added = strtoll(f[9], NULL, 10);
             s->tagged = true;
             if (c->n == cap) c->v = xrealloc(c->v, (cap = cap ? cap * 2 : 1024) * sizeof *c->v);
             c->v[c->n++] = s;
@@ -171,7 +180,9 @@ static void cache_load(catalog *c)
 static void cache_save(const catalog *c)
 {
     buf b = {0};
+    const char *root = L.complete ? L.root : "";
     buf_add(&b, CACHE_MAGIC, sizeof CACHE_MAGIC);
+    buf_add(&b, root, strlen(root) + 1);
     for (size_t i = 0; i < c->n; i++) {
         const song *s = c->v[i];
         if (!s->tagged) continue;
@@ -180,6 +191,7 @@ static void cache_save(const catalog *c)
                    s->number, 0, (double)s->duration, 0);
         const char *const text[] = {s->title, s->artist, s->album};
         for (size_t k = 0; k < LEN(text); k++) buf_add(&b, text[k] ? text[k] : "", text[k] ? strlen(text[k]) + 1 : 1);
+        buf_printf(&b, "%lld%c", (long long)s->added, 0);
     }
     char *path = cache_path();
     write_file(path, b.p, b.n); /* losing it only costs time */
@@ -195,12 +207,6 @@ typedef struct {
     size_t mask;
 } path_map;
 
-static size_t hash(const char *s)
-{
-    uint64_t h = 14695981039346656037u; /* FNV-1a */
-    for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211u;
-    return (size_t)(h ^ h >> 32);
-}
 
 static path_map map_build(const catalog *c)
 {
@@ -208,7 +214,7 @@ static path_map map_build(const catalog *c)
     while (size < c->n * 2) size *= 2;
     path_map m = {xcalloc(size, sizeof(uint32_t)), size - 1};
     for (size_t i = 0; i < c->n; i++) {
-        size_t h = hash(c->v[i]->path) & m.mask;
+        size_t h = str_hash(c->v[i]->path) & m.mask;
         while (m.slot[h]) h = (h + 1) & m.mask;
         m.slot[h] = (uint32_t)i + 1;
     }
@@ -217,7 +223,7 @@ static path_map map_build(const catalog *c)
 
 static song *map_find(const path_map *m, const catalog *c, const char *path)
 {
-    for (size_t h = hash(path) & m->mask; m->slot[h]; h = (h + 1) & m->mask)
+    for (size_t h = str_hash(path) & m->mask; m->slot[h]; h = (h + 1) & m->mask)
         if (!strcmp(c->v[m->slot[h] - 1]->path, path)) return c->v[m->slot[h] - 1];
     return NULL;
 }
@@ -269,9 +275,9 @@ static void scan(const char *root)
 {
     if (!L.root || strcmp(L.root, root)) {
         catalog_clear(&L.known);
-        cache_load(&L.known);
         free(L.root);
         L.root = xstrdup(root);
+        cache_load(&L.known);
     }
     restrict_to(&L.known, root);
     publish(&L.known, true);
@@ -287,6 +293,9 @@ static void scan(const char *root)
     path_map map = map_build(&L.known);
     catalog now = {.v = xmalloc(files.n * sizeof *now.v)};
     size_t waiting = 0, reused = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t today = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
     for (size_t i = 0; i < files.n && !L.stop; i++) {
         struct stat st;
         if (stat(files.v[i], &st)) continue;
@@ -296,7 +305,9 @@ static void scan(const char *root)
             song_ref(s);
             reused++;
         } else {
+            int64_t added = s ? s->added : L.complete ? today : mtime;
             s = song_new(files.v[i]);
+            s->added = added;
             s->mtime = mtime;
             s->size = (int64_t)st.st_size;
             song_index(s, root); /* can be found by its name already */
@@ -316,6 +327,7 @@ static void scan(const char *root)
     for (size_t i = 0; i < now.n && !L.stop; i++) {
         if (now.v[i]->tagged) continue;
         song *s = song_new(now.v[i]->path); /* the old one may be in use */
+        s->added = now.v[i]->added;
         s->mtime = now.v[i]->mtime;
         s->size = now.v[i]->size;
         song_read_tags(s);
@@ -327,7 +339,8 @@ static void scan(const char *root)
             shown = now_ns();
         }
     }
-    bool changed = waiting || reused != L.known.n;
+    bool changed = waiting || reused != L.known.n || !L.complete;
+    if (!L.stop) L.complete = true;
     catalog_clear(&L.known);
     L.known = now;
     if (!L.stop) publish(&L.known, false);
@@ -413,6 +426,52 @@ bool library_progress(size_t *done, size_t *total)
     return L.shown && L.shown->scanning;
 }
 
+static void append_song(tracklist *out, const song *s)
+{
+    track *t = track_new(s->path);
+    if (s->title) t->title = xstrdup(s->title);
+    if (s->artist) t->artist = xstrdup(s->artist);
+    if (s->album) t->album = xstrdup(s->album);
+    t->number = s->number;
+    t->duration = s->duration;
+    tl_append(out, t);
+    track_unref(t);
+}
+
+static int by_added(const void *pa, const void *pb)
+{
+    const song *a = *(song *const *)pa, *b = *(song *const *)pb;
+    if (a->added != b->added) return a->added < b->added ? 1 : -1;
+    return natural_cmp(a->path, b->path);
+}
+
+static int by_path(const void *a, const void *b)
+{
+    return natural_cmp((*(song *const *)a)->path, (*(song *const *)b)->path);
+}
+
+static bool same_folder(const char *a, const char *b)
+{
+    size_t n = (size_t)(path_base(a) - a);
+    return n == (size_t)(path_base(b) - b) && !memcmp(a, b, n);
+}
+
+void library_recent(tracklist *out, int max)
+{
+    size_t n = 0;
+    song **v = xmalloc((L.shown ? L.shown->n : 0) * sizeof *v);
+    for (size_t i = 0; L.shown && i < L.shown->n; i++)
+        if (L.shown->v[i]->tagged && L.shown->v[i]->playable) v[n++] = L.shown->v[i];
+    if (n) qsort(v, n, sizeof *v, by_added);
+    n = MIN(n, (size_t)max);
+    for (size_t i = 0, k; i < n; i = k) {
+        for (k = i + 1; k < n && same_folder(v[i]->path, v[k]->path) && v[k - 1]->added - v[k]->added < TOGETHER_NS;) k++;
+        qsort(v + i, k - i, sizeof *v, by_path);
+        for (size_t j = i; j < k; j++) append_song(out, v[j]);
+    }
+    free(v);
+}
+
 int library_search(const char *query, tracklist *out, int max)
 {
     buf words = {0};
@@ -429,14 +488,7 @@ int library_search(const char *query, tracklist *out, int max)
         int k = 0;
         while (k < nwords && strstr(s->fold, word[k])) k++;
         if (k < nwords || hits++ >= max) continue;
-        track *t = track_new(s->path);
-        if (s->title) t->title = xstrdup(s->title);
-        if (s->artist) t->artist = xstrdup(s->artist);
-        if (s->album) t->album = xstrdup(s->album);
-        t->number = s->number;
-        t->duration = s->duration;
-        tl_append(out, t);
-        track_unref(t);
+        append_song(out, s);
     }
     free(words.p);
     return hits;

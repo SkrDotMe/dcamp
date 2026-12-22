@@ -7,6 +7,7 @@
 #define APP_H
 
 #include "library.h"
+#include "lyrics.h"
 #include "player.h"
 #include "playlist.h"
 #include "term.h"
@@ -14,10 +15,13 @@
 #include "vis.h"
 #include "worker.h"
 
-typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH } left_mode;
+typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH, LEFT_LYRICS } left_mode;
 typedef enum { FOCUS_LEFT, FOCUS_QUEUE } focus_side;
 typedef enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE } repeat_mode;
-typedef enum { MODAL_NONE, MODAL_HELP, MODAL_MENU, MODAL_PROMPT } modal_kind;
+typedef enum { MODAL_NONE, MODAL_HELP, MODAL_MENU, MODAL_PROMPT, MODAL_EQ } modal_kind;
+/* Playlists that make themselves. */
+typedef enum { AUTO_NONE, AUTO_FAVOURITES, AUTO_MOST_PLAYED, AUTO_RECENT, AUTO_COUNT } auto_list;
+#define TABS 6
 
 /* Cursor, scroll position and filter of one list. `map` translates visible
  * rows to list indices. */
@@ -29,7 +33,7 @@ typedef struct {
     bool stale;
 } view;
 
-typedef enum { ENTRY_UP, ENTRY_DIR, ENTRY_LIST, ENTRY_AUDIO } entry_type;
+typedef enum { ENTRY_UP, ENTRY_DIR, ENTRY_AUTO, ENTRY_LIST, ENTRY_AUDIO } entry_type;
 
 typedef struct {
     char *name;
@@ -81,7 +85,9 @@ typedef struct {
     entries lists;
     view lists_view;
     tracklist edit;
-    char *edit_path;
+    char *edit_path;     /* the open playlist, or */
+    auto_list edit_auto; /* the open automatic one */
+    bool auto_stale;     /* its content has changed */
     view edit_view;
 
     /* search in the library */
@@ -92,6 +98,15 @@ typedef struct {
     int found_total; /* may exceed the number of tracks shown */
     bool found_stale; /* a newer index is available */
     uint64_t scan_time;
+
+    /* lyrics of the current track */
+    lyrics lyrics;
+    uint32_t lyrics_id;  /* track they were asked for */
+    bool lyrics_ready;
+    unsigned lyrics_version;
+    int lyrics_line;     /* being sung */
+    uint64_t lyrics_moved; /* when the user last scrolled */
+    view lyrics_view;
 
     /* queue and playback */
     tracklist queue;
@@ -109,9 +124,24 @@ typedef struct {
     int volume; /* percent */
     bool muted;
     gain_mode gain;
+    eq_settings eq;
+    int eq_band; /* selected in the dialog */
+    int crossfade; /* seconds */
     unsigned jumps;        /* counts seeks, for mpris.c */
     unsigned tags_version; /* counts arrivals of tags */
     player_status st;
+
+    /* sleep timer */
+    uint64_t sleep_at; /* 0 if off */
+    bool sleep_track;  /* stop after the current track */
+    float sleep_gain;  /* below 1 while fading out */
+    int sleep_shown;   /* minutes on the screen */
+
+    /* how long the current track has really been heard */
+    double heard;
+    uint64_t heard_at;
+    uint32_t heard_serial;
+    bool counted;
 
     /* dialogs */
     modal_kind modal;
@@ -132,7 +162,8 @@ typedef struct {
     /* rectangles of the last frame, for the mouse */
     struct {
         rect left, queue, progress, volume, vis, menu;
-        rect tabs[5];
+        rect tabs[TABS];
+        int lyric_rows[200]; /* view row per row of the panel, or -1 */
     } hit;
 } app;
 
@@ -145,6 +176,8 @@ void app_save_state(void);
 void app_free(void);
 /* Applies finished background work and player events. */
 void app_poll(void);
+/* Milliseconds until app_poll has to run although nothing happens, or -1. */
+int app_timeout(void);
 
 void toast(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void toast_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -173,6 +206,11 @@ void app_toggle_mute(void);
 void app_set_shuffle(bool on);
 void app_set_repeat(repeat_mode mode);
 void app_set_gain(gain_mode mode);
+void app_apply_eq(void); /* after a change of A.eq */
+void app_set_crossfade(int seconds);
+#define SLEEP_AFTER_TRACK (-1)
+void app_set_sleep(int minutes); /* 0 turns the timer off */
+int app_sleep_minutes(void);     /* left, rounded up; 0 if there is no timer */
 
 /* ------------------------------------------------- files and playlists --- */
 void app_open_dir(const char *path, const char *select);
@@ -186,6 +224,13 @@ void app_play_folder(int from); /* replaces the queue by the open directory */
 void app_load_playlist(const char *path, int from);
 void app_edit_playlist(const char *path);
 void app_close_edit(void);
+const char *app_auto_name(auto_list a);
+auto_list app_auto_find(const entry *e); /* AUTO_NONE for ordinary playlists */
+void app_auto_collect(auto_list a, tracklist *out);
+void app_open_auto(auto_list a);
+void app_play_auto(auto_list a, int from);
+void app_like(const tracklist *l); /* or the opposite, if all are favourites */
+void app_unlike(const tracklist *l);
 void app_append_to_playlist(const char *path, const tracklist *src);
 void app_dirs_to_playlist(const char *path, strlist dirs); /* takes ownership */
 char *app_list_path(const char *name);
@@ -193,6 +238,7 @@ char *app_list_path(const char *name);
 void app_open_search(void);
 void app_search(const char *query);
 void app_set_library(const char *path);
+void app_open_lyrics(void);
 /* Wrap every change of a list: undo, saving playlists, the next track. */
 void app_edit_begin(tracklist *l);
 void app_edit_end(tracklist *l);

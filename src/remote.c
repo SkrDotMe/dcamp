@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "app.h"
+#include "stats.h"
 
 #define MAX_CLIENTS (REMOTE_FDS - 1)
 #define MAX_REQUEST (1u << 20)
@@ -72,6 +73,10 @@ static void status(buf *out)
     buf_printf(out, "volume=%d\nmuted=%s\nshuffle=%s\nrepeat=%s\n", A.volume, A.muted ? "yes" : "no",
                A.shuffle ? "on" : "off", repeats[A.repeat]);
     buf_printf(out, "queue=%d\nindex=%d\n", A.queue.n, tl_index(&A.queue, A.current) + 1);
+    if (t) buf_printf(out, "plays=%d\nfavourite=%s\n", stats_plays(t->path), stats_liked(t->path) ? "yes" : "no");
+    if (A.sleep_track) buf_str(out, "sleep=track\n");
+    else if (A.sleep_at) buf_printf(out, "sleep=%d\n", app_sleep_minutes());
+    else buf_str(out, "sleep=off\n");
 }
 
 static bool execute(const char *cmd, strlist *add, buf *out)
@@ -128,6 +133,16 @@ static bool execute(const char *cmd, strlist *add, buf *out)
             return false;
         }
         app_set_volume(arg[0] == '+' || arg[0] == '-' ? A.volume + (int)v : (int)v);
+    } else if (IS("sleep")) {
+        char *end;
+        long v = strtol(arg, &end, 10);
+        if (!strcmp(arg, "off")) v = 0;
+        else if (!strcmp(arg, "track")) v = SLEEP_AFTER_TRACK;
+        else if (end == arg || *end || v < 1 || v > 1440) {
+            buf_printf(out, "not a number of minutes, \"track\" or \"off\": %s\n", arg);
+            return false;
+        }
+        app_set_sleep((int)v);
     } else {
         buf_printf(out, "unknown command: %s\n", cmd);
         return false;

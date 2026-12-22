@@ -8,10 +8,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "stats.h"
+
 /* Shuffle keys: history grows from 1, "play next" sits between, the rest is
  * random above UNPLAYED. */
 #define HISTORY_END (1ull << 31)
 #define UNPLAYED (1ull << 32)
+
+#define SLEEP_FADE_NS 30000000000u
+#define FOLLOW_NS 6000000000u /* lyrics follow the music again after scrolling */
+#define AUTO_LENGTH 200       /* tracks in a generated list */
 
 app A;
 
@@ -104,6 +110,7 @@ static bool match_list(int i, const char *f) { return str_contains_fold(A.lists.
 static bool match_edit(int i, const char *f) { return match_track(A.edit.v[i], f); }
 static bool match_found(int i, const char *f) { return match_track(A.found.v[i], f); }
 static bool match_queue(int i, const char *f) { return match_track(A.queue.v[i], f); }
+static bool match_lyrics(int i, const char *f) { return str_contains_fold(A.lyrics.v[i].text, f); }
 
 void app_sync_views(void)
 {
@@ -112,12 +119,13 @@ void app_sync_views(void)
     view_sync(&A.edit_view, A.edit.n, A.edit.version, match_edit);
     view_sync(&A.found_view, A.found.n, A.found.version, match_found);
     view_sync(&A.queue_view, A.queue.n, A.queue.version, match_queue);
+    view_sync(&A.lyrics_view, A.lyrics.n, A.lyrics_version, match_lyrics);
 }
 
 view *app_view(void)
 {
     if (A.focus == FOCUS_QUEUE) return &A.queue_view;
-    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view};
+    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view, &A.lyrics_view};
     return left[A.left];
 }
 
@@ -189,7 +197,7 @@ static track *peek_next(bool manual)
 static void sync_next(void)
 {
     if (!A.current || !A.want_play) return;
-    track *t = peek_next(false);
+    track *t = A.sleep_track ? NULL : peek_next(false);
     uint32_t id = t ? t->id : 0;
     if (A.sent_valid && id == A.sent_next) return;
     A.sent_next = id;
@@ -305,7 +313,7 @@ void app_seek_by(double s)
 static void apply_volume(void)
 {
     /* A cubic curve makes equal steps sound about equally large. */
-    float v = A.muted ? 0.0f : (float)A.volume / 100.0f;
+    float v = A.muted ? 0.0f : (float)A.volume / 100.0f * A.sleep_gain;
     player_set_volume(v * v * v);
     A.dirty = true;
 }
@@ -339,12 +347,84 @@ void app_set_gain(gain_mode mode)
     toast("Volume levelling: %s", names[mode]);
 }
 
+void app_apply_eq(void)
+{
+    player_set_eq(&A.eq);
+    A.dirty = true;
+}
+
+void app_set_crossfade(int seconds)
+{
+    A.crossfade = CLAMP(seconds, 0, MAX_CROSSFADE);
+    player_set_crossfade(A.crossfade);
+    if (A.crossfade) toast("Crossfade: %d seconds, albums stay gapless", A.crossfade);
+    else toast("Crossfade: off");
+}
+
 void app_set_repeat(repeat_mode mode)
 {
     static const char *const names[] = {"off", "all", "one track"};
     A.repeat = mode;
     sync_next();
     toast("Repeat: %s", names[A.repeat]);
+}
+
+/* --------------------------------------------------------- sleep timer --- */
+
+static void set_sleep_gain(float g)
+{
+    if (g == A.sleep_gain) return;
+    A.sleep_gain = g;
+    apply_volume();
+}
+
+void app_set_sleep(int minutes)
+{
+    A.sleep_track = minutes == SLEEP_AFTER_TRACK;
+    A.sleep_at = minutes > 0 ? now_ns() + (uint64_t)minutes * 60000000000u : 0;
+    set_sleep_gain(1);
+    sync_next();
+    if (A.sleep_track) toast("Sleep timer: stops after this track");
+    else if (minutes > 0) toast("Sleep timer: %d minute%s", minutes, minutes == 1 ? "" : "s");
+    else toast("Sleep timer: off");
+}
+
+int app_sleep_minutes(void)
+{
+    uint64_t now = now_ns();
+    return A.sleep_at > now ? (int)((A.sleep_at - now + 59999999999u) / 60000000000u) : 0;
+}
+
+static void poll_sleep(void)
+{
+    if (!A.sleep_at) return;
+    uint64_t now = now_ns();
+    int minutes = app_sleep_minutes();
+    if (minutes != A.sleep_shown) A.dirty = true;
+    A.sleep_shown = minutes;
+    if (now < A.sleep_at) {
+        uint64_t left = A.sleep_at - now;
+        set_sleep_gain(left < SLEEP_FADE_NS ? (float)((double)left / SLEEP_FADE_NS) : 1);
+        return;
+    }
+    A.sleep_at = 0;
+    /* Pausing keeps the position. The volume only returns once the engine
+     * knows about the pause, so nothing is heard of it. */
+    player_set_paused(true);
+    player_get_status(&A.st);
+    set_sleep_gain(1);
+    toast("The sleep timer has paused the music, Space continues");
+}
+
+/* The track has ended and the timer waited for it. */
+static bool sleep_after_track(void)
+{
+    if (!A.sleep_track || (A.current && A.current->bad)) return false;
+    A.sleep_track = false;
+    track *t = peek_next(false);
+    if (t && A.current) set_current(t); /* Space continues there */
+    toast("The sleep timer has stopped the music");
+    return true;
 }
 
 /* -------------------------------------------------------- list changes --- */
@@ -583,6 +663,7 @@ void app_reload_lists(const char *select)
 {
     char *was = select ? xstrdup(select) : NULL;
     entries_clear(&A.lists);
+    for (auto_list a = AUTO_NONE + 1; a < AUTO_COUNT; a++) entries_push(&A.lists, app_auto_name(a), ENTRY_AUTO);
     DIR *d = opendir(A.list_dir);
     for (struct dirent *e; d && (e = readdir(d));)
         if (e->d_name[0] != '.' && playlist_is_name(e->d_name)) entries_push(&A.lists, e->d_name, ENTRY_LIST);
@@ -626,9 +707,12 @@ void app_edit_playlist(const char *path)
 
 void app_close_edit(void)
 {
+    unsigned version = A.edit.version;
     tl_free(&A.edit);
+    A.edit.version = version + 1;
     free(A.edit_path);
     A.edit_path = NULL;
+    A.edit_auto = AUTO_NONE;
     if (A.left == LEFT_EDIT) A.left = LEFT_PLAYLISTS;
     A.dirty = true;
 }
@@ -674,21 +758,29 @@ void app_dirs_to_playlist(const char *path, strlist dirs)
 #define SEARCH_MAX 5000              /* tracks shown */
 #define RESCAN_NS 60000000000u       /* reuse an index that is younger */
 
-static void refresh_found(bool keep_cursor)
+/* Exchanges the content of a generated list, optionally staying on the same
+ * track. Takes over `now`. */
+static void regenerate(tracklist *l, view *v, tracklist now, bool keep_cursor)
 {
-    int i = view_index(&A.found_view);
-    char *at = keep_cursor && i >= 0 && i < A.found.n ? xstrdup(A.found.v[i]->path) : NULL;
-    unsigned version = A.found.version;
-    tl_free(&A.found);
-    A.found_total = library_search(A.query, &A.found, SEARCH_MAX);
-    A.found.version = version + 1;
-    A.found_stale = false;
-    if (!keep_cursor) A.found_view.cur = A.found_view.top = 0;
+    int i = view_index(v);
+    char *at = keep_cursor && i >= 0 && i < l->n ? xstrdup(l->v[i]->path) : NULL;
+    now.version = l->version + 1;
+    tl_free(l);
+    *l = now;
+    if (!keep_cursor) v->cur = v->top = 0;
     app_sync_views();
-    for (i = 0; at && i < A.found.n; i++)
-        if (!strcmp(A.found.v[i]->path, at)) view_show(&A.found_view, i);
+    for (i = 0; at && i < l->n; i++)
+        if (!strcmp(l->v[i]->path, at)) view_show(v, i);
     free(at);
     A.dirty = true;
+}
+
+static void refresh_found(bool keep_cursor)
+{
+    tracklist now = {0};
+    A.found_total = library_search(A.query, &now, SEARCH_MAX);
+    A.found_stale = false;
+    regenerate(&A.found, &A.found_view, now, keep_cursor);
 }
 
 void app_search(const char *query)
@@ -697,18 +789,23 @@ void app_search(const char *query)
     refresh_found(false);
 }
 
-void app_open_search(void)
+static void update_library(void)
 {
-    A.vis_full = false;
-    A.left = LEFT_SEARCH;
-    A.focus = FOCUS_LEFT;
-    A.dirty = true;
     size_t done, total;
     uint64_t now = now_ns();
     if (!A.library) return;
     if (A.scan_time && (now - A.scan_time < RESCAN_NS || library_progress(&done, &total))) return;
     A.scan_time = now;
     library_scan(A.library);
+}
+
+void app_open_search(void)
+{
+    A.vis_full = false;
+    A.left = LEFT_SEARCH;
+    A.focus = FOCUS_LEFT;
+    A.dirty = true;
+    update_library();
 }
 
 void app_set_library(const char *path)
@@ -728,9 +825,157 @@ void app_set_library(const char *path)
 
 static void poll_library(void)
 {
-    if (library_poll()) A.found_stale = true;
+    if (library_poll()) {
+        A.found_stale = true;
+        if (A.edit_auto == AUTO_RECENT) A.auto_stale = true;
+    }
     /* Marks would be lost, so a new index waits until they are gone. */
     if (A.found_stale && A.left == LEFT_SEARCH && !tl_marked(&A.found)) refresh_found(true);
+}
+
+/* ------------------------------------------------- automatic playlists --- */
+
+static const char *const auto_names[] = {"", "Favourites", "Most played", "Recently added"};
+
+const char *app_auto_name(auto_list a) { return auto_names[a]; }
+
+auto_list app_auto_find(const entry *e)
+{
+    auto_list a = e->type == ENTRY_AUTO ? AUTO_COUNT - 1 : AUTO_NONE;
+    while (a > AUTO_NONE && strcmp(e->name, auto_names[a])) a--;
+    return a;
+}
+
+void app_auto_collect(auto_list a, tracklist *out)
+{
+    if (a == AUTO_FAVOURITES) stats_favourites(out);
+    if (a == AUTO_MOST_PLAYED) stats_most_played(out, AUTO_LENGTH);
+    if (a == AUTO_RECENT) {
+        update_library();
+        library_recent(out, AUTO_LENGTH);
+    }
+}
+
+static void refresh_auto(bool keep_cursor)
+{
+    tracklist now = {0};
+    app_auto_collect(A.edit_auto, &now);
+    /* The tags of tracks that stay need not be read again. */
+    for (int i = 0; i < now.n && now.n <= 1000; i++)
+        for (int k = 0; k < A.edit.n; k++) {
+            if (strcmp(now.v[i]->path, A.edit.v[k]->path) || !A.edit.v[k]->title) continue;
+            track_unref(now.v[i]);
+            now.v[i] = track_clone(A.edit.v[k]);
+            break;
+        }
+    A.auto_stale = false;
+    regenerate(&A.edit, &A.edit_view, now, keep_cursor);
+    for (int i = 0; i < A.edit.n; i++)
+        if (!A.edit.v[i]->title) worker_scan(A.edit.v[i]);
+}
+
+void app_open_auto(auto_list a)
+{
+    app_close_edit();
+    A.edit_auto = a;
+    A.edit_view.filter[0] = 0;
+    refresh_auto(false);
+    A.left = LEFT_EDIT;
+    A.focus = FOCUS_LEFT;
+}
+
+void app_play_auto(auto_list a, int from)
+{
+    tracklist t = {0};
+    if (a == A.edit_auto && A.edit.n) /* exactly what the user sees */
+        for (int i = 0; i < A.edit.n; i++) {
+            track *c = track_clone(A.edit.v[i]);
+            tl_append(&t, c);
+            track_unref(c);
+        }
+    else app_auto_collect(a, &t);
+    size_t done, total;
+    if (t.n) replace_queue(&t, from);
+    else if (a == AUTO_FAVOURITES) toast("No favourites yet: press * on a track");
+    else if (a == AUTO_MOST_PLAYED) toast("Nothing has been played long enough yet");
+    else if (!A.library) toast("Choose a music folder first: L in the files");
+    else toast(library_progress(&done, &total) || !total ? "Scanning the library, try again soon" : "The library is empty");
+    tl_free(&t);
+}
+
+static void like_all(const tracklist *l, bool on)
+{
+    for (int i = 0; i < l->n; i++) stats_like(l->v[i]->path, on);
+    if (A.edit_auto == AUTO_FAVOURITES) A.auto_stale = true;
+    char label[200];
+    if (l->n == 1) track_label(l->v[0], label, sizeof label);
+    else snprintf(label, sizeof label, "%d tracks", l->n);
+    toast("%s: %s", on ? "Favourite" : "No longer a favourite", label);
+}
+
+void app_like(const tracklist *l)
+{
+    bool all = true;
+    for (int i = 0; i < l->n; i++) all &= stats_liked(l->v[i]->path);
+    if (l->n) like_all(l, !all);
+}
+
+void app_unlike(const tracklist *l)
+{
+    if (l->n) like_all(l, false);
+}
+
+static void poll_auto(void)
+{
+    if (A.auto_stale && A.edit_auto && !tl_marked(&A.edit)) refresh_auto(true);
+}
+
+/* -------------------------------------------------------------- lyrics --- */
+
+void app_open_lyrics(void)
+{
+    A.vis_full = false;
+    A.left = LEFT_LYRICS;
+    A.focus = FOCUS_LEFT;
+    A.lyrics_moved = 0;
+    if (A.lyrics_ready && !A.lyrics.n) A.lyrics_id = 0; /* a file may have been added since */
+    A.dirty = true;
+}
+
+static bool lyrics_visible(void) { return A.left == LEFT_LYRICS && !A.vis_full; }
+
+static void replace_lyrics(lyrics *l)
+{
+    lyrics_free(&A.lyrics);
+    if (l) {
+        A.lyrics = *l;
+        *l = (lyrics){0};
+    }
+    A.lyrics_version++;
+    A.lyrics_line = -1;
+    A.lyrics_moved = 0;
+    A.lyrics_view.cur = A.lyrics_view.top = 0;
+    A.lyrics_view.filter[0] = 0;
+    app_sync_views();
+    A.dirty = true;
+}
+
+static void poll_lyrics(void)
+{
+    if (!lyrics_visible()) return;
+    uint32_t id = A.current ? A.current->id : 0;
+    if (id != A.lyrics_id) {
+        A.lyrics_id = id;
+        A.lyrics_ready = false;
+        replace_lyrics(NULL);
+        if (id) worker_find_lyrics(A.current);
+    }
+    if (!A.lyrics.synced) return;
+    int line = lyrics_at(&A.lyrics, A.st.state == PLAYER_STOPPED ? A.resume_at : A.st.position);
+    if (line != A.lyrics_line) A.dirty = true;
+    A.lyrics_line = line;
+    if (A.lyrics_moved && now_ns() - A.lyrics_moved > FOLLOW_NS) A.lyrics_moved = 0;
+    if (!A.lyrics_moved) view_show(&A.lyrics_view, MAX(line, 0));
 }
 
 /* -------------------------------------------------------------- events --- */
@@ -758,6 +1003,12 @@ static void poll_worker(void)
             add_files(&r->files, r->tag);
             continue;
         }
+        if (r->type == RESULT_LYRICS) {
+            if (r->t->id != A.lyrics_id) continue; /* the track has changed since */
+            replace_lyrics(&r->lyrics);
+            A.lyrics_ready = true;
+            continue;
+        }
         track *t = r->t;
         take_text(&t->title, &r->tags.title);
         take_text(&t->artist, &r->tags.artist);
@@ -773,6 +1024,28 @@ static void poll_worker(void)
     if (A.edit_view.filter[0]) A.edit_view.stale = true;
     sync_next(); /* the next track may have turned out to be unplayable */
     A.dirty = true;
+}
+
+/* Counts a track once half of it, or four minutes, has really been heard. */
+static void count_play(player_state before)
+{
+    uint64_t now = now_ns();
+    double passed = (double)(now - A.heard_at) * 1e-9;
+    A.heard_at = now;
+    if (A.st.serial != A.heard_serial) {
+        A.heard_serial = A.st.serial;
+        A.heard = 0;
+        A.counted = false;
+        return;
+    }
+    if (A.counted || before != PLAYER_PLAYING || A.st.state != PLAYER_PLAYING) return;
+    A.heard += MIN(passed, 2.0);
+    if (A.heard < (A.st.duration > 0 ? MIN(A.st.duration / 2, 240) : 60)) return;
+    A.counted = true;
+    track *t = find_track(A.st.id);
+    if (!t) return;
+    stats_add_play(t->path);
+    if (A.edit_auto == AUTO_MOST_PLAYED) A.auto_stale = true;
 }
 
 static void poll_player(void)
@@ -794,6 +1067,7 @@ static void poll_player(void)
     player_state before = A.st.state;
     player_get_status(&A.st);
     if (A.st.state != before) A.dirty = true;
+    count_play(before);
 
     if (A.st.id && !A.st.busy && A.st.serial != A.serial) {
         /* The audible track changed. */
@@ -811,7 +1085,7 @@ static void poll_player(void)
         A.dirty = true;
     }
     if (A.st.state == PLAYER_STOPPED && !A.st.busy && A.want_play) {
-        track *t = device_error ? NULL : peek_next(false);
+        track *t = device_error || sleep_after_track() ? NULL : peek_next(false);
         if (t) {
             app_play(t, 0, false);
         } else {
@@ -827,10 +1101,32 @@ void app_poll(void)
     poll_worker();
     poll_library();
     poll_player();
+    poll_sleep();
+    poll_auto();
+    poll_lyrics();
     if (A.toast_until && now_ns() > A.toast_until) {
         A.toast_until = 0;
         A.dirty = true;
     }
+}
+
+int app_timeout(void)
+{
+    uint64_t now = now_ns(), at = UINT64_MAX;
+    if (A.toast_until) at = A.toast_until;
+    if (A.sleep_at) {
+        uint64_t left = A.sleep_at > now ? A.sleep_at - now : 0;
+        uint64_t minute = left % 60000000000u; /* until the number changes */
+        at = MIN(at, left <= SLEEP_FADE_NS ? now + 100000000 : now + MIN(minute, left - SLEEP_FADE_NS));
+    }
+    if (lyrics_visible() && A.lyrics.synced) {
+        int next = A.lyrics_line + 1;
+        if (A.st.state == PLAYER_PLAYING && next < A.lyrics.n)
+            at = MIN(at, now + (uint64_t)(MAX(A.lyrics.v[next].time - A.st.position, 0) * 1e9));
+        if (A.lyrics_moved) at = MIN(at, A.lyrics_moved + FOLLOW_NS);
+    }
+    if (at == UINT64_MAX) return -1;
+    return at > now ? (int)MIN((at - now) / 1000000, (uint64_t)3600000) + 1 : 0;
 }
 
 /* --------------------------------------------------------- persistence --- */
@@ -851,6 +1147,9 @@ void app_init(void)
     A.volume = 70;
     A.fps = 30;
     A.gain = GAIN_ALBUM;
+    A.eq.on = true;
+    A.sleep_gain = 1;
+    A.lyrics_line = -1;
     A.dirty = true;
 }
 
@@ -858,6 +1157,17 @@ static int clamp_int(const char *s, int lo, int hi)
 {
     long v = strtol(s, NULL, 10);
     return (int)CLAMP(v, (long)lo, (long)hi);
+}
+
+static void load_bands(const char *s)
+{
+    for (int i = 0; i < EQ_BANDS; i++) {
+        char *end;
+        long v = strtol(s, &end, 10);
+        if (end == s) return;
+        A.eq.db[i] = (int8_t)CLAMP(v, -EQ_MAX_DB, EQ_MAX_DB);
+        s = end;
+    }
 }
 
 void app_load_state(void)
@@ -890,6 +1200,12 @@ void app_load_state(void)
             A.fps = clamp_int(v, 5, 60);
         } else if (!strcmp(l, "replaygain")) {
             A.gain = (gain_mode)clamp_int(v, 0, 2);
+        } else if (!strcmp(l, "equalizer")) {
+            A.eq.on = clamp_int(v, 0, 1);
+        } else if (!strcmp(l, "equalizer_bands")) {
+            load_bands(v);
+        } else if (!strcmp(l, "crossfade")) {
+            A.crossfade = clamp_int(v, 0, MAX_CROSSFADE);
         } else if (!strcmp(l, "library")) {
             library = v;
         } else if (!strcmp(l, "directory")) {
@@ -902,7 +1218,12 @@ void app_load_state(void)
     }
     apply_volume();
     player_set_gain_mode(A.gain);
+    player_set_eq(&A.eq);
+    player_set_crossfade(A.crossfade);
 
+    path = state_path("history");
+    stats_init(path);
+    free(path);
     path = state_path("queue.m3u8");
     playlist_load(&A.queue, path);
     free(path);
@@ -933,6 +1254,8 @@ void app_save_state(void)
     buf_printf(&b, "theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n", TH.name,
                vis_name(A.vis), A.vis_strip, A.volume, (int)A.repeat, A.shuffle);
     buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
+    buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
+    for (int i = 0; i < EQ_BANDS; i++) buf_printf(&b, "%d%c", A.eq.db[i], i + 1 < EQ_BANDS ? ' ' : '\n');
     if (A.library && !strchr(A.library, '\n')) buf_printf(&b, "library=%s\n", A.library);
     if (A.dir && !strchr(A.dir, '\n')) buf_printf(&b, "directory=%s\n", A.dir);
     int at = tl_index(&A.queue, A.current);
@@ -967,6 +1290,9 @@ void app_free(void)
     free(A.edit_view.map);
     free(A.queue_view.map);
     free(A.found_view.map);
+    free(A.lyrics_view.map);
+    lyrics_free(&A.lyrics);
+    stats_free();
     free(A.library);
     free(A.dir);
     free(A.list_dir);

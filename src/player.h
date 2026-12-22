@@ -4,13 +4,15 @@
  * A decoder thread fills a lock-free ring buffer that the audio callback
  * drains. The callback never locks, allocates or makes system calls. Tracks
  * with equal sample rates follow each other without a gap, and the device is
- * opened at the rate of the file so that dcamp itself never resamples.
+ * opened at the rate of the file so that dcamp itself never resamples. If
+ * asked to, the end of a track is mixed into the beginning of the next one.
  */
 #ifndef PLAYER_H
 #define PLAYER_H
 
 #include "common.h"
 #include "decoder.h"
+#include "eq.h"
 #include "tags.h"
 
 typedef enum { PLAYER_STOPPED, PLAYER_PLAYING, PLAYER_PAUSED } player_state;
@@ -45,6 +47,14 @@ void player_set_volume(float linear);
 
 /* ReplayGain. Takes effect at once, also on audio that is already queued. */
 void player_set_gain_mode(gain_mode mode);
+
+/* Takes effect at once and shows in player_tap. */
+void player_set_eq(const eq_settings *s);
+
+/* Overlap of successive tracks in seconds, 0 for none. Consecutive tracks of
+ * an album and tracks with different sample rates never overlap. */
+#define MAX_CROSSFADE 12
+void player_set_crossfade(int seconds);
 
 void player_get_status(player_status *st);
 /* Takes one error from the queue. *id is 0 if it concerns the device. */

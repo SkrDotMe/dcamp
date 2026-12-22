@@ -29,9 +29,11 @@ static void usage(FILE *f)
           "  -f, --fps N             visualizer frames per second, 5 to 60 (default 30)\n"
           "  -c, --color MODE        auto, true, 256, 16 or none\n"
           "  -g, --replaygain MODE   even out loudness by album (default), track or off\n"
+          "  -e, --equalizer NAME    equalizer preset, or off\n"
+          "      --crossfade SECS    overlap tracks by up to 12 seconds, 0 turns it off\n"
           "      --library DIR       music folder for the search, remembered\n"
           "  -n, --null-output       play silently, without a sound device\n"
-          "  -l, --list              list themes and visualizers\n"
+          "  -l, --list              list themes, visualizers and equalizer presets\n"
           "  -p, --probe FILE ...    print information about files and test decoding\n"
           "  -h, --help              show this help\n"
           "  -V, --version           show the version\n"
@@ -41,6 +43,7 @@ static void usage(FILE *f)
           "      --play, --pause, --toggle, --stop, --next, --prev, --quit\n"
           "      --seek [+|-]TIME    go to a time or jump, such as 1:30, +10 or -5\n"
           "      --volume [+|-]N     set or change the volume in percent\n"
+          "      --sleep MINUTES     fade out and pause then; also \"track\" or \"off\"\n"
           "      --add FILE ...      add files, folders or playlists to its queue\n"
           "      --status            print what is playing, one key=value per line\n"
           "\n"
@@ -110,11 +113,8 @@ static int next_timeout(uint64_t next_frame, bool animate)
         double f = A.st.position - (double)(long)A.st.position;
         ms = (int)((1.0 - f) * 1000) + 5;
     }
-    if (A.toast_until) {
-        int t = A.toast_until > now ? (int)((A.toast_until - now) / 1000000) + 1 : 0;
-        ms = ms < 0 ? t : MIN(ms, t);
-    }
-    return ms;
+    int t = app_timeout();
+    return ms < 0 || (t >= 0 && t < ms) ? t : ms;
 }
 
 static void run(int sig_fd)
@@ -186,11 +186,11 @@ static void run(int sig_fd)
 /* Options without a short form. Those from OPT_PLAY on address a player that
  * is already running. */
 enum {
-    OPT_LIBRARY = 256, OPT_PLAY, OPT_PAUSE, OPT_TOGGLE, OPT_STOP, OPT_NEXT, OPT_PREV, OPT_QUIT, OPT_SEEK,
-    OPT_VOLUME, OPT_STATUS, OPT_ADD,
+    OPT_LIBRARY = 256, OPT_CROSSFADE, OPT_PLAY, OPT_PAUSE, OPT_TOGGLE, OPT_STOP, OPT_NEXT, OPT_PREV, OPT_QUIT, OPT_SEEK,
+    OPT_VOLUME, OPT_STATUS, OPT_SLEEP, OPT_ADD,
 };
 static const char *const remote_names[] = {"play", "pause", "toggle", "stop",   "next",  "previous",
-                                           "quit", "seek",  "volume", "status", "add"};
+                                           "quit", "seek",  "volume", "status", "sleep", "add"};
 
 int main(int argc, char **argv)
 {
@@ -206,11 +206,13 @@ int main(int argc, char **argv)
         {"next", no_argument, 0, OPT_NEXT},   {"prev", no_argument, 0, OPT_PREV},
         {"quit", no_argument, 0, OPT_QUIT},   {"seek", required_argument, 0, OPT_SEEK},
         {"volume", required_argument, 0, OPT_VOLUME}, {"status", no_argument, 0, OPT_STATUS},
-        {"add", no_argument, 0, OPT_ADD},     {0, 0, 0, 0},
+        {"add", no_argument, 0, OPT_ADD},     {"sleep", required_argument, 0, OPT_SLEEP},
+        {"equalizer", required_argument, 0, 'e'}, {"crossfade", required_argument, 0, OPT_CROSSFADE},
+        {0, 0, 0, 0},
     };
     setlocale(LC_CTYPE, "");
     const char *theme_name = NULL, *vis = NULL, *library = NULL;
-    int fps = 0, gain = -1;
+    int fps = 0, gain = -1, eq = -1, crossfade = -1; /* eq: the number of presets means off */
     bool null_output = false, add = false;
     strlist commands = {0};
     color_mode colors = term_detect_colors();
@@ -220,7 +222,7 @@ int main(int argc, char **argv)
     free(themes);
     free(config);
 
-    for (int c; (c = getopt_long(argc, argv, "t:v:f:c:g:nlphV", options, NULL)) != -1;) {
+    for (int c; (c = getopt_long(argc, argv, "t:v:f:c:g:e:nlphV", options, NULL)) != -1;) {
         switch (c) {
         case 't': theme_name = optarg; break;
         case 'v': vis = optarg; break;
@@ -241,6 +243,8 @@ int main(int argc, char **argv)
             for (int i = 0; i < theme_count(); i++) printf("  %s\n", theme_get(i)->name);
             puts("Visualizers:");
             for (int i = 0; i < VIS_COUNT; i++) printf("  %s\n", vis_name((vis_mode)i));
+            puts("Equalizer presets:");
+            for (int i = 0; i < eq_preset_count(); i++) printf("  %s\n", eq_preset_name(i));
             return 0;
         case 'p': return probe(argv + optind, argc - optind);
         case 'h': usage(stdout); return 0;
@@ -253,9 +257,27 @@ int main(int argc, char **argv)
                 return 2;
             }
             break;
+        case 'e':
+            eq = !strcmp(optarg, "off") ? eq_preset_count() : eq_preset_find(optarg);
+            if (eq < 0) {
+                fprintf(stderr, APP_NAME ": unknown equalizer preset '%s' (see --list)\n", optarg);
+                return 2;
+            }
+            break;
+        case OPT_CROSSFADE: {
+            char *end;
+            long v = strtol(optarg, &end, 10);
+            if (end == optarg || *end || v < 0 || v > MAX_CROSSFADE) {
+                fprintf(stderr, APP_NAME ": not a crossfade from 0 to %d seconds: %s\n", MAX_CROSSFADE, optarg);
+                return 2;
+            }
+            crossfade = (int)v;
+            break;
+        }
         case OPT_LIBRARY: library = optarg; break;
         case OPT_ADD: add = true; break;
         case OPT_SEEK:
+        case OPT_SLEEP:
         case OPT_VOLUME: strlist_push(&commands, xasprintf("%s %s", remote_names[c - OPT_PLAY], optarg)); break;
         default:
             if (c < OPT_PLAY) {
@@ -321,6 +343,12 @@ int main(int argc, char **argv)
     if (vis) A.vis = (vis_mode)vis_find(vis);
     if (fps) A.fps = CLAMP(fps, 5, 60);
     if (gain >= 0) player_set_gain_mode(A.gain = (gain_mode)gain);
+    if (eq >= 0) {
+        A.eq.on = eq < eq_preset_count();
+        if (A.eq.on) eq_preset_apply(&A.eq, eq);
+        app_apply_eq();
+    }
+    if (crossfade >= 0) player_set_crossfade(A.crossfade = crossfade);
     if (library) {
         char *full = path_normalize(library, NULL); /* relative to the shell, not to the last folder */
         app_set_library(full);

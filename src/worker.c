@@ -14,7 +14,8 @@
 
 typedef struct job {
     struct job *next;
-    track *t;      /* scan */
+    track *t;      /* scan or lyrics */
+    bool lyrics;
     strlist paths; /* walk */
     int tag;
 } job;
@@ -30,7 +31,7 @@ static struct {
     int event_fd;
     _Atomic bool quit; /* also polled while walking */
     bool busy;
-    job_queue walks, scans; /* walks go first: the user is waiting for them */
+    job_queue urgent, scans; /* the user is waiting for walks and lyrics */
     result *done, **done_tail;
 } W;
 
@@ -102,9 +103,10 @@ static result *run(job *j)
 {
     result *r = xcalloc(1, sizeof *r);
     if (j->t) {
-        r->type = RESULT_TAGS;
+        r->type = j->lyrics ? RESULT_LYRICS : RESULT_TAGS;
         r->t = j->t;
-        tags_read(j->t->path, &r->tags);
+        if (j->lyrics) lyrics_load(&r->lyrics, j->t->path);
+        else tags_read(j->t->path, &r->tags);
         return r;
     }
     r->type = RESULT_FILES;
@@ -123,7 +125,7 @@ static void *worker_main(void *arg)
     (void)arg;
     pthread_mutex_lock(&W.mx);
     while (!W.quit) {
-        job *j = dequeue(&W.walks);
+        job *j = dequeue(&W.urgent);
         if (!j) j = dequeue(&W.scans);
         if (!j) {
             W.busy = false;
@@ -153,7 +155,7 @@ void worker_init(void)
     pthread_mutex_init(&W.mx, NULL);
     pthread_cond_init(&W.cv, NULL);
     W.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    W.walks.tail = &W.walks.head;
+    W.urgent.tail = &W.urgent.head;
     W.scans.tail = &W.scans.head;
     W.done_tail = &W.done;
     pthread_create(&W.thread, NULL, worker_main, NULL);
@@ -166,7 +168,7 @@ void worker_shutdown(void)
     pthread_cond_signal(&W.cv);
     pthread_mutex_unlock(&W.mx);
     pthread_join(W.thread, NULL);
-    for (job *j; (j = dequeue(&W.walks)) || (j = dequeue(&W.scans));) {
+    for (job *j; (j = dequeue(&W.urgent)) || (j = dequeue(&W.scans));) {
         track_unref(j->t);
         strlist_free(&j->paths);
         free(j);
@@ -186,12 +188,20 @@ void worker_scan(track *t)
     enqueue(&W.scans, j);
 }
 
+void worker_find_lyrics(track *t)
+{
+    job *j = xcalloc(1, sizeof *j);
+    j->t = track_ref(t);
+    j->lyrics = true;
+    enqueue(&W.urgent, j);
+}
+
 void worker_walk(strlist paths, int tag)
 {
     job *j = xcalloc(1, sizeof *j);
     j->paths = paths;
     j->tag = tag;
-    enqueue(&W.walks, j);
+    enqueue(&W.urgent, j);
 }
 
 result *worker_take(void)
@@ -207,6 +217,7 @@ void result_free(result *r)
 {
     track_unref(r->t);
     tags_free(&r->tags);
+    lyrics_free(&r->lyrics);
     strlist_free(&r->files);
     free(r);
 }
@@ -214,7 +225,7 @@ void result_free(result *r)
 bool worker_busy(void)
 {
     pthread_mutex_lock(&W.mx);
-    bool b = W.busy || W.walks.head || W.scans.head;
+    bool b = W.busy || W.urgent.head || W.scans.head;
     pthread_mutex_unlock(&W.mx);
     return b;
 }

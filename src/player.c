@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +25,14 @@
 #define IDLE_NS 1500000000u /* pause length after which the device is closed */
 #define MAX_SEGMENTS 16
 #define MAX_ERRORS 8
+#define EQ_NEW 4 /* flags a filter that the callback has not picked up */
+
+/* What the tags say about a track, as far as it affects playback. */
+typedef struct {
+    loudness loud;
+    char *album;
+    int number;
+} track_meta;
 
 /* One contiguous run of a track inside the ring buffer. */
 typedef struct {
@@ -36,6 +45,7 @@ typedef struct {
     loudness loud;
     bool leveled;
     float gain_db;
+    bool faded; /* begins underneath the end of the previous track */
 } segment;
 
 typedef struct {
@@ -56,6 +66,8 @@ static struct {
     _Atomic float volume;
     _Atomic bool paused;
     _Atomic int gain_mode;
+    _Atomic int crossfade_ms;
+    _Atomic int eq_mid; /* slot of `eq` that is handed over, maybe with EQ_NEW */
 
     _Alignas(64) _Atomic uint64_t rd;
     _Atomic uint64_t block_start; /* position and time of the last callback */
@@ -64,6 +76,9 @@ static struct {
     _Atomic bool device_lost;
     float gain; /* callback only */
     float ramp_step;
+    int eq_front;
+    eq_state eq_mem;
+    eq_filter eq[3]; /* being used, handed over and being written */
 
     _Alignas(64) pthread_mutex_t mx;
     pthread_cond_t cv;
@@ -92,6 +107,8 @@ static struct {
     uint32_t next_id;
     bool next_changed;
     double seek_target; /* reported until a seek has taken effect, else < 0 */
+    eq_settings eq_set;
+    int eq_back;
 
     /* --- decoder thread only --- */
     ma_context ctx;
@@ -100,10 +117,15 @@ static struct {
     bool dev_open, dev_running;
     decoder *dec;   /* feeding the last segment */
     float dec_gain; /* linear, applied while decoding */
-    decoder *ready; /* opened next track that waits for a rate change */
+    uint64_t dec_pos;
+    track_meta dec_meta;
+    decoder *ready; /* opened next track that waits for its turn */
     char *ready_path;
     uint32_t ready_id;
-    loudness ready_loud;
+    track_meta ready_meta;
+    decoder *tail; /* the previous track while it fades out */
+    float tail_gain;
+    uint64_t tail_at, tail_len;
     uint64_t paused_since;
 } P;
 
@@ -130,6 +152,28 @@ static void mix(float *restrict out, const float *restrict in, size_t n, float t
     for (size_t k = i * 2; k < n * 2; k++) out[k] += in[k] * g;
 }
 
+/* Filters frames of the ring in place just before they are heard, so changes
+ * act at once and the visualizer shows the result. */
+static void equalize(uint64_t pos, uint64_t n)
+{
+    if (!n) return;
+    eq_filter old;
+    bool change = atomic_load_explicit(&P.eq_mid, memory_order_relaxed) & EQ_NEW;
+    if (change) {
+        old = P.eq[P.eq_front];
+        P.eq_front = atomic_exchange_explicit(&P.eq_mid, P.eq_front, memory_order_acq_rel) & 3;
+    }
+    const eq_filter *f = &P.eq[P.eq_front];
+    while (n) {
+        uint64_t at = pos & RING_MASK, k = MIN(n, RING_FRAMES - at);
+        if (change) eq_run_change(&old, f, &P.eq_mem, P.ring + at * 2, k);
+        else eq_run(f, &P.eq_mem, P.ring + at * 2, k);
+        change = false;
+        pos += k;
+        n -= k;
+    }
+}
+
 static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 frames)
 {
     (void)dev;
@@ -140,12 +184,15 @@ static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 f
     uint64_t rd = atomic_load_explicit(&P.rd, memory_order_relaxed);
     uint64_t skip = atomic_load_explicit(&P.skip, memory_order_acquire);
     uint64_t wr = atomic_load_explicit(&P.wr, memory_order_acquire);
-    bool paused = atomic_load_explicit(&P.paused, memory_order_relaxed);
+    /* The volume first: whoever pauses and then raises it is not heard. */
+    float volume = atomic_load_explicit(&P.volume, memory_order_acquire);
+    bool paused = atomic_load_explicit(&P.paused, memory_order_acquire);
 
     if (skip > rd) {
         /* Fade out what was playing underneath the fade-in of the new audio. */
-        uint64_t n = MIN(MIN(skip - rd, (uint64_t)frames), (uint64_t)TAIL_FRAMES);
-        for (uint64_t i = 0; P.gain > 0 && i < n; i++) {
+        uint64_t n = P.gain > 0 ? MIN(MIN(skip - rd, (uint64_t)frames), (uint64_t)TAIL_FRAMES) : 0;
+        equalize(rd, n);
+        for (uint64_t i = 0; i < n; i++) {
             float g = P.gain * (1.0f - (float)i / (float)n);
             const float *s = P.ring + ((rd + i) & RING_MASK) * 2;
             out[i * 2] = s[0] * g;
@@ -153,9 +200,10 @@ static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 f
         }
         rd = skip;
         P.gain = 0;
+        P.eq_mem = (eq_state){0};
     }
 
-    float target = paused ? 0.0f : atomic_load_explicit(&P.volume, memory_order_relaxed);
+    float target = paused ? 0.0f : volume;
     uint64_t n = MIN(wr - rd, (uint64_t)frames);
     if (paused) {
         /* Consume only as much as the fade-out needs. */
@@ -165,6 +213,7 @@ static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 f
     atomic_store_explicit(&P.block_start, rd, memory_order_relaxed);
     atomic_store_explicit(&P.block_time, now_ns(), memory_order_relaxed);
 
+    equalize(rd, n);
     uint64_t at = rd & RING_MASK, first = MIN(n, RING_FRAMES - at);
     mix(out, P.ring + at * 2, first, target);
     if (n > first) mix(out + first * 2, P.ring, n - first, target);
@@ -216,6 +265,15 @@ static void close_device(void)
     atomic_store(&P.device_lost, false);
 }
 
+/* Three slots let the callback always find a complete filter without waiting:
+ * the finished one is swapped with the slot in the middle. */
+static void update_eq_locked(void)
+{
+    if (!P.dev_rate) return; /* follows when the device is opened */
+    eq_design(&P.eq[P.eq_back], &P.eq_set, P.dev_rate);
+    P.eq_back = atomic_exchange_explicit(&P.eq_mid, P.eq_back | EQ_NEW, memory_order_acq_rel) & 3;
+}
+
 static bool open_device(uint32_t rate)
 {
     if (P.dev_open && P.dev_rate == rate) return true;
@@ -242,6 +300,7 @@ static bool open_device(uint32_t rate)
     P.dev_open = true;
     P.ramp_step = 1.0f / (RAMP_SECONDS * (float)rate);
     P.gain = 0;
+    P.eq_mem = (eq_state){0};
     uint32_t inner = P.dev.playback.internalSampleRate ? P.dev.playback.internalSampleRate : rate;
     uint64_t lat = (uint64_t)P.dev.playback.internalPeriodSizeInFrames * rate / inner *
                    (P.dev.playback.internalPeriods > 1 ? P.dev.playback.internalPeriods - 1 : 1);
@@ -249,6 +308,7 @@ static bool open_device(uint32_t rate)
     P.dev_rate = rate;
     P.latency = (uint32_t)MIN(lat, (uint64_t)rate / 2);
     P.backend = ma_get_backend_name(P.ctx.backend);
+    update_eq_locked();
     pthread_mutex_unlock(&P.mx);
     return true;
 }
@@ -286,13 +346,14 @@ static void flush_locked(void)
     clear_segments_locked();
 }
 
-static loudness read_loudness(const char *path)
+static void read_meta(track_meta *m, const char *path)
 {
     tags t;
     tags_read(path, &t);
-    loudness l = t.loud;
+    free(m->album);
+    *m = (track_meta){t.loud, t.album, t.track};
+    t.album = NULL;
     tags_free(&t);
-    return l;
 }
 
 /* Announces what the current decoder is about to write into the ring. */
@@ -323,11 +384,18 @@ static void drop_ready(void)
     P.ready_path = NULL;
 }
 
+static void drop_tail(void)
+{
+    decoder_close(P.tail);
+    P.tail = NULL;
+}
+
 static void halt(void)
 {
     decoder_close(P.dec);
     P.dec = NULL;
     drop_ready();
+    drop_tail();
     pthread_mutex_lock(&P.mx);
     flush_locked();
     P.state = PLAYER_STOPPED;
@@ -364,17 +432,19 @@ static bool begin(const char *path, uint32_t id, double pos, bool paused)
     decoder_close(P.dec);
     P.dec = NULL;
     drop_ready();
+    drop_tail();
     if (!open_device(info->rate)) {
         decoder_close(d);
         halt();
         return false;
     }
-    loudness loud = read_loudness(path);
+    read_meta(&P.dec_meta, path);
     P.dec = d;
+    P.dec_pos = frame;
     pthread_mutex_lock(&P.mx);
     flush_locked();
     atomic_store(&P.paused, paused); /* after the flush, or old audio leaks out */
-    push_segment_locked(path, id, frame, info, &loud, ++P.serial);
+    push_segment_locked(path, id, frame, info, &P.dec_meta.loud, ++P.serial);
     P.state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
     P.starting = false;
     P.seek_target = -1;
@@ -429,9 +499,11 @@ static void do_seek(double pos)
     pthread_mutex_unlock(&P.mx);
 
     drop_ready();
+    drop_tail();
     uint64_t frame = pos > 0 ? (uint64_t)(pos * s.info.rate) : 0;
     if (s.info.frames && frame >= s.info.frames) frame = s.info.frames - 1;
     if (last && P.dec && decoder_seek(P.dec, frame)) {
+        P.dec_pos = frame;
         pthread_mutex_lock(&P.mx);
         flush_locked();
         push_segment_locked(s.path, s.id, frame, &s.info, &s.loud, s.serial);
@@ -458,19 +530,6 @@ static void do_regain(void)
     if (pos >= 0) do_seek(pos);
 }
 
-/* Makes the opened next track the one being decoded. */
-static void attach_ready(void)
-{
-    P.dec = P.ready;
-    P.ready = NULL;
-    pthread_mutex_lock(&P.mx);
-    push_segment_locked(P.ready_path, P.ready_id, 0, decoder_info(P.dec), &P.ready_loud, ++P.serial);
-    pthread_mutex_unlock(&P.mx);
-    free(P.ready_path);
-    P.ready_path = NULL;
-    notify();
-}
-
 /* Forgets segments that have been played completely. */
 static void trim_segments(void)
 {
@@ -484,23 +543,138 @@ static void trim_segments(void)
     pthread_mutex_unlock(&P.mx);
 }
 
+/* Opens the announced next track. */
+static void prepare_next(void)
+{
+    if (P.ready || P.nseg >= MAX_SEGMENTS) return;
+    pthread_mutex_lock(&P.mx);
+    P.ready_path = P.next_path;
+    P.ready_id = P.next_id;
+    P.next_path = NULL;
+    pthread_mutex_unlock(&P.mx);
+    if (!P.ready_path) return;
+    const char *err;
+    P.ready = decoder_open(P.ready_path, &err);
+    if (P.ready) {
+        read_meta(&P.ready_meta, P.ready_path);
+    } else {
+        push_error(P.ready_id, "%s", err);
+        free(P.ready_path);
+        P.ready_path = NULL;
+    }
+}
+
+/* Makes the opened next track the one being decoded. */
+static void attach_ready(void)
+{
+    P.dec = P.ready;
+    P.dec_pos = 0;
+    P.ready = NULL;
+    free(P.dec_meta.album);
+    P.dec_meta = P.ready_meta;
+    P.ready_meta = (track_meta){0};
+    pthread_mutex_lock(&P.mx);
+    push_segment_locked(P.ready_path, P.ready_id, 0, decoder_info(P.dec), &P.dec_meta.loud, ++P.serial);
+    P.seg[P.nseg - 1].faded = P.tail != NULL;
+    pthread_mutex_unlock(&P.mx);
+    free(P.ready_path);
+    P.ready_path = NULL;
+    notify();
+}
+
+/* ----------------------------------------------------------- crossfade --- */
+
+/* Consecutive tracks of an album may flow into each other, so they are joined
+ * without a gap instead. */
+static bool album_continues(void)
+{
+    const track_meta *a = &P.dec_meta, *b = &P.ready_meta;
+    if (!a->album || !b->album || strcasecmp(a->album, b->album)) return false;
+    if (a->number && b->number) return b->number == a->number + 1;
+    char *da = path_dir(P.seg[P.nseg - 1].path), *db = path_dir(P.ready_path);
+    bool same = !strcmp(da, db);
+    free(da);
+    free(db);
+    return same;
+}
+
+/* Close to the end of a track, turns it into the tail that is mixed into the
+ * beginning of the next one. */
+static void try_crossfade(void)
+{
+    uint64_t total = decoder_info(P.dec)->frames;
+    uint64_t want = (uint64_t)atomic_load(&P.crossfade_ms) * P.dev_rate / 1000;
+    if (!want || P.tail || total <= P.dec_pos) return;
+    uint64_t left = total - P.dec_pos;
+    if (left > MIN(want, total / 2) + CHUNK_FRAMES || left < P.dev_rate / 4) return;
+    trim_segments();
+    prepare_next();
+    if (!P.ready || P.nseg >= MAX_SEGMENTS) return;
+    const audio_info *next = decoder_info(P.ready);
+    if (next->rate != P.dev_rate || (next->frames && left > next->frames / 2) || album_continues()) return;
+    P.tail = P.dec;
+    P.tail_gain = P.dec_gain;
+    P.tail_at = 0;
+    P.tail_len = left;
+    attach_ready();
+}
+
+/* Fades the new track in and adds the old one. The sum of both powers stays
+ * constant, which keeps the loudness even. */
+static void mix_tail(float *restrict out, size_t frames)
+{
+    static float in[CHUNK_FRAMES * 2];
+    size_t n = (size_t)MIN((uint64_t)frames, P.tail_len - P.tail_at), got = 0;
+    for (size_t r; got < n && (r = decoder_read(P.tail, in + got * 2, n - got)); got += r) {}
+    memset(in + got * 2, 0, sizeof(float) * 2 * (n - got));
+    float step = 1.5707963f / (float)P.tail_len;
+    for (size_t i = 0; i < n; i++) {
+        float t = (float)(P.tail_at + i) * step, up = sinf(t), down = cosf(t) * P.tail_gain;
+        out[i * 2] = out[i * 2] * up + in[i * 2] * down;
+        out[i * 2 + 1] = out[i * 2 + 1] * up + in[i * 2 + 1] * down;
+    }
+    P.tail_at += n;
+    if (P.tail_at >= P.tail_len) drop_tail();
+}
+
+/* After a queued crossfade has been taken back: continues to decode the old
+ * track, which is the last segment again, from the end of the buffer. */
+static void resume_old(void)
+{
+    const segment *s = &P.seg[P.nseg - 1];
+    uint64_t frame = s->base + (atomic_load_explicit(&P.wr, memory_order_relaxed) - s->start);
+    const char *err;
+    P.dec = P.tail ? P.tail : decoder_open(s->path, &err);
+    P.tail = NULL;
+    if (P.dec && !decoder_seek(P.dec, frame)) {
+        decoder_close(P.dec);
+        P.dec = NULL;
+    }
+    P.dec_pos = frame;
+    P.dec_gain = s->gain_db != 0 ? powf(10.0f, s->gain_db / 20.0f) : 1.0f;
+    read_meta(&P.dec_meta, s->path);
+}
+
 /* The user picked another successor: take back what was queued of the old one,
  * unless it is about to be heard. */
 static void cancel_queued_next(void)
 {
     drop_ready();
+    bool resume = false;
     pthread_mutex_lock(&P.mx);
     const segment *last = &P.seg[P.nseg - 1];
     uint64_t rd = atomic_load_explicit(&P.rd, memory_order_acquire);
     /* Rewinding the writer is only safe well ahead of the reader. */
     if (P.nseg > 1 && segment_at_locked(playhead_locked()) < P.nseg - 1 && last->start > rd + P.dev_rate / 2) {
         atomic_store_explicit(&P.wr, last->start, memory_order_release);
+        resume = last->faded;
         free(last->path);
         P.nseg--;
         decoder_close(P.dec);
         P.dec = NULL;
     }
     pthread_mutex_unlock(&P.mx);
+    if (resume) resume_old();
 }
 
 /* Performs one unit of work. Returns how long the thread may sleep in ms,
@@ -539,24 +713,7 @@ static int64_t work(void)
 
     if (!P.dec) {
         trim_segments();
-        if (!P.ready && P.nseg < MAX_SEGMENTS) {
-            pthread_mutex_lock(&P.mx);
-            P.ready_path = P.next_path;
-            P.ready_id = P.next_id;
-            P.next_path = NULL;
-            pthread_mutex_unlock(&P.mx);
-            if (P.ready_path) {
-                const char *err;
-                P.ready = decoder_open(P.ready_path, &err);
-                if (P.ready) {
-                    P.ready_loud = read_loudness(P.ready_path);
-                } else {
-                    push_error(P.ready_id, "%s", err);
-                    free(P.ready_path);
-                    P.ready_path = NULL;
-                }
-            }
-        }
+        prepare_next();
         if (P.ready && decoder_info(P.ready)->rate == P.dev_rate) {
             attach_ready();
             return 0;
@@ -577,6 +734,7 @@ static int64_t work(void)
             return -1;
         }
     } else if (occupied + CHUNK_FRAMES <= limit) {
+        try_crossfade();
         uint64_t at = wr & RING_MASK;
         size_t n = (size_t)MIN((uint64_t)CHUNK_FRAMES, RING_FRAMES - at);
         size_t got = decoder_read(P.dec, P.ring + at * 2, n);
@@ -585,10 +743,13 @@ static int64_t work(void)
                 float *restrict out = P.ring + at * 2, g = P.dec_gain;
                 for (size_t i = 0; i < got * 2; i++) out[i] *= g;
             }
+            P.dec_pos += got;
+            if (P.tail) mix_tail(P.ring + at * 2, got);
             atomic_store_explicit(&P.wr, wr + got, memory_order_release);
         } else {
             decoder_close(P.dec);
             P.dec = NULL;
+            drop_tail();
         }
         if (state == PLAYER_PLAYING) start_device();
         return 0;
@@ -654,6 +815,8 @@ static void *decoder_main(void *arg)
     halt();
     close_device();
     if (P.ctx_ok) ma_context_uninit(&P.ctx);
+    free(P.dec_meta.album);
+    free(P.ready_meta.album);
     return NULL;
 }
 
@@ -664,6 +827,10 @@ bool player_init(bool null_output)
     P.null_output = null_output;
     P.seek_target = -1;
     atomic_store(&P.volume, 1.0f);
+    for (size_t i = 0; i < LEN(P.eq); i++) P.eq[i].preamp = 1;
+    P.eq_front = 0;
+    atomic_store(&P.eq_mid, 1);
+    P.eq_back = 2;
     P.ring = xcalloc(RING_FRAMES, sizeof(float) * 2);
     P.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     pthread_mutex_init(&P.mx, NULL);
@@ -686,6 +853,7 @@ void player_shutdown(void)
     free(P.next_path);
     free(P.ring);
     close(P.event_fd);
+    memset(&P, 0, sizeof P);
 }
 
 int player_event_fd(void) { return P.event_fd; }
@@ -766,6 +934,16 @@ void player_set_gain_mode(gain_mode mode)
     pthread_mutex_lock(&P.mx);
     P.cmd.regain = true;
     pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_set_crossfade(int seconds) { atomic_store(&P.crossfade_ms, CLAMP(seconds, 0, MAX_CROSSFADE) * 1000); }
+
+void player_set_eq(const eq_settings *s)
+{
+    pthread_mutex_lock(&P.mx);
+    P.eq_set = *s;
+    update_eq_locked();
     pthread_mutex_unlock(&P.mx);
 }
 
