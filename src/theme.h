@@ -1,4 +1,4 @@
-/* Colour themes: built in, plus user themes from ~/.config/dcamp/themes. */
+/* Colour themes: those of all dc programs, plus user themes from ~/.config/dcamp/themes. */
 #ifndef THEME_H
 #define THEME_H
 
@@ -27,6 +27,12 @@ const theme *theme_get(int i);
 int theme_find(const char *name); /* case-insensitive, -1 if unknown */
 int theme_current(void);
 void theme_select(int i);
+/* The settings that the dc programs share (~/.config/dc/config), if the user
+ * has them: the theme and the bits of colour (0, 4, 8, 24), or -1. */
+int theme_shared(void);
+int theme_color_bits(void);
+/* Keeps the active theme in them. False and the reason if that fails. */
+bool theme_save(char *msg, size_t size);
 
 color color_mix(color a, color b, float t);
 /* Visualizer colour for a level between 0 and 1. */

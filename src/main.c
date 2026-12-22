@@ -239,6 +239,9 @@ int main(int argc, char **argv)
     theme_init(themes);
     free(themes);
     free(config);
+    if (colors != COLORS_NONE && theme_color_bits() >= 0)
+        colors = theme_color_bits() == 24 ? COLORS_TRUE : theme_color_bits() == 8 ? COLORS_256
+                 : theme_color_bits() ? COLORS_16 : COLORS_NONE;
 
     for (int c; (c = getopt_long(argc, argv, "t:v:f:c:g:e:nlphV", options, NULL)) != -1;) {
         switch (c) {
@@ -357,6 +360,7 @@ int main(int argc, char **argv)
         return 1;
     }
     app_load_state();
+    if (theme_shared() >= 0) theme_select(theme_shared()); /* goes before the last used one */
     if (theme_name) theme_select(theme_find(theme_name));
     if (vis) A.vis = (vis_mode)vis_find(vis);
     if (fps) A.fps = CLAMP(fps, 5, 60);
