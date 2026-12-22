@@ -110,6 +110,7 @@ static bool match_file(int i, const char *f)
 static bool match_list(int i, const char *f) { return str_contains_fold(A.lists.v[i].name, f); }
 static bool match_edit(int i, const char *f) { return match_track(A.edit.v[i], f); }
 static bool match_found(int i, const char *f) { return match_track(A.found.v[i], f); }
+static bool match_radio(int i, const char *f) { return match_track(A.radio.v[i], f); }
 static bool match_queue(int i, const char *f) { return match_track(A.queue.v[i], f); }
 static bool match_lyrics(int i, const char *f) { return str_contains_fold(A.lyrics.v[i].text, f); }
 
@@ -121,19 +122,20 @@ void app_sync_views(void)
     view_sync(&A.found_view, A.found.n, A.found.version, match_found);
     view_sync(&A.queue_view, A.queue.n, A.queue.version, match_queue);
     view_sync(&A.lyrics_view, A.lyrics.n, A.lyrics_version, match_lyrics);
+    view_sync(&A.radio_view, A.radio.n, A.radio.version, match_radio);
 }
 
 view *app_view(void)
 {
     if (A.focus == FOCUS_QUEUE) return &A.queue_view;
-    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view, &A.lyrics_view};
+    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view, &A.lyrics_view, &A.radio_view};
     return left[A.left];
 }
 
 tracklist *app_tracks(void)
 {
     if (A.focus == FOCUS_QUEUE) return &A.queue;
-    return A.left == LEFT_EDIT ? &A.edit : A.left == LEFT_SEARCH ? &A.found : NULL;
+    return A.left == LEFT_EDIT ? &A.edit : A.left == LEFT_SEARCH ? &A.found : A.left == LEFT_RADIO ? &A.radio : NULL;
 }
 
 /* ------------------------------------------------------------ playback --- */
@@ -864,6 +866,42 @@ static void poll_library(void)
     if (A.found_stale && A.left == LEFT_SEARCH && !tl_marked(&A.found)) refresh_found(true);
 }
 
+/* ------------------------------------------------------------ stations --- */
+
+void app_open_radio(void)
+{
+    A.vis_full = false;
+    A.left = LEFT_RADIO;
+    A.focus = FOCUS_LEFT;
+    A.dirty = true;
+}
+
+void app_find_stations(const char *query)
+{
+    /* The answer to the same question would be the same. */
+    if (A.radio_asked && !strcmp(query, A.radio_query) && (A.radio.n || stations_busy())) return;
+    snprintf(A.radio_query, sizeof A.radio_query, "%s", query);
+    A.radio_asked = true;
+    stations_search(A.radio_query);
+    A.dirty = true;
+}
+
+static void poll_stations(void)
+{
+    station_list l;
+    if (!stations_poll(&l)) return;
+    station_list_free(&A.stations);
+    A.stations = l;
+    tracklist now = {0};
+    for (size_t i = 0; i < l.n; i++) {
+        track *t = track_new(l.v[i].url);
+        t->title = xstrdup(l.v[i].name);
+        tl_append(&now, t);
+        track_unref(t);
+    }
+    regenerate(&A.radio, &A.radio_view, now, false);
+}
+
 /* ------------------------------------------------- automatic playlists --- */
 
 static const char *const auto_names[] = {"", "Favourites", "Most played", "Recently added"};
@@ -1158,6 +1196,7 @@ void app_poll(void)
 {
     poll_worker();
     poll_library();
+    poll_stations();
     poll_player();
     poll_sleep();
     poll_auto();
@@ -1335,6 +1374,8 @@ void app_free(void)
     tl_free(&A.queue);
     tl_free(&A.edit);
     tl_free(&A.found);
+    tl_free(&A.radio);
+    station_list_free(&A.stations);
     tl_free(&A.pending);
     strlist_free(&A.pending_dirs);
     strlist_free(&A.menu.items);
@@ -1348,6 +1389,7 @@ void app_free(void)
     free(A.edit_view.map);
     free(A.queue_view.map);
     free(A.found_view.map);
+    free(A.radio_view.map);
     free(A.lyrics_view.map);
     lyrics_free(&A.lyrics);
     stats_free();

@@ -9,6 +9,7 @@
 | Audio callback | equalizes and copies samples from the ring buffer | never                 |
 | Worker         | walks folders, reads tags and lyrics          | condition variable        |
 | Library        | keeps the search index up to date             | condition variable        |
+| Stations       | one search in the station directory, then ends | network                  |
 
 The UI thread talks to the others through short critical sections and is woken
 by event file descriptors. Application state needs no locks, because only the UI
@@ -31,6 +32,7 @@ same global CRC table. All threads write identical values, so it is harmless.
 | `eq.c`              | equalizer: presets, filter design and processing                   |
 | `decoder.c`         | one interface over the bundled decoders                            |
 | `stream.c`          | radio stations: HTTP, TLS, redirects, playlists, song titles       |
+| `stations.c`        | search in the directory of radio-browser.info                      |
 | `tags.c`            | ID3, Vorbis comments and durations, without decoding audio         |
 | `lyrics.c`          | finds lyrics and parses LRC                                        |
 | `stats.c`           | play counts and favourites                                         |
@@ -86,6 +88,14 @@ streams every song is a file of its own, and its tags contain the title.
 - **Lost connections** are opened again after 0, 1, 2, 4, 8 and 15 seconds. The clock
   starts over once ten seconds have been received. While paused, the connection is
   closed together with the sound device.
+
+The station directory is asked through the same HTTP client. It compares names literally
+and knows styles only as tags, so `stations.c` first separates a country from the query,
+then asks for names and for tags, and checks the words of every answer itself. A small
+JSON reader picks the few fields that matter. Every search has a thread of its own; a new
+search cancels the previous one through its event descriptor and waits for its end, which
+takes a few milliseconds. For tests, `STATIONS_SERVER` and `USER_AGENT` can be set when
+compiling.
 
 ## Loudness
 

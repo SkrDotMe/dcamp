@@ -10,18 +10,19 @@
 #include "lyrics.h"
 #include "player.h"
 #include "playlist.h"
+#include "stations.h"
 #include "term.h"
 #include "theme.h"
 #include "vis.h"
 #include "worker.h"
 
-typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH, LEFT_LYRICS } left_mode;
+typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH, LEFT_LYRICS, LEFT_RADIO } left_mode;
 typedef enum { FOCUS_LEFT, FOCUS_QUEUE } focus_side;
 typedef enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE } repeat_mode;
 typedef enum { MODAL_NONE, MODAL_HELP, MODAL_MENU, MODAL_PROMPT, MODAL_EQ } modal_kind;
 /* Playlists that make themselves. */
 typedef enum { AUTO_NONE, AUTO_FAVOURITES, AUTO_MOST_PLAYED, AUTO_RECENT, AUTO_COUNT } auto_list;
-#define TABS 6
+#define TABS 7
 
 /* Cursor, scroll position and filter of one list. `map` translates visible
  * rows to list indices. */
@@ -98,6 +99,13 @@ typedef struct {
     int found_total; /* may exceed the number of tracks shown */
     bool found_stale; /* a newer index is available */
     uint64_t scan_time;
+
+    /* search in the station directory */
+    char radio_query[256];
+    bool radio_asked;
+    station_list stations;
+    tracklist radio; /* the same stations in the same order */
+    view radio_view;
 
     /* lyrics of the current track */
     lyrics lyrics;
@@ -239,6 +247,8 @@ char *app_list_path(const char *name);
 void app_open_search(void);
 void app_search(const char *query);
 void app_set_library(const char *path);
+void app_open_radio(void);
+void app_find_stations(const char *query); /* asks the directory on the internet */
 void app_open_lyrics(void);
 /* Wrap every change of a list: undo, saving playlists, the next track. */
 void app_edit_begin(tracklist *l);

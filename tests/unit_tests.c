@@ -23,6 +23,7 @@
 #include "lyrics.h"
 #include "player.h"
 #include "playlist.h"
+#include "stations.h"
 #include "stats.h"
 #include "stream.h"
 #include "tags.h"
@@ -533,6 +534,19 @@ static bool scan_done(void)
     return false;
 }
 
+/* Waits for the last of several requests; results of earlier ones may still
+ * arrive before. */
+static bool scan_finds(int n)
+{
+    char name[256];
+    size_t done, total;
+    for (int ms = 0; ms < 5000; ms += 5, usleep(5000)) {
+        library_poll();
+        if (!library_progress(&done, &total) && done == total && search("", name, sizeof name) == n) return true;
+    }
+    return false;
+}
+
 static void test_library(void)
 {
     char *music = path_join(dir, "music"), *sub = path_join(music, "\xc3\x84lbum 1"), *cache = path_join(dir, "cache"), name[256];
@@ -577,11 +591,9 @@ static void test_library(void)
     CHECK(search("third", name, sizeof name) == 1 && search("northern", name, sizeof name) == 0);
     /* A new request replaces a running one. */
     for (int i = 0; i < 50; i++) library_scan(i % 2 ? music : sub);
-    CHECK(scan_done());
-    CHECK(search("", name, sizeof name) == 2);
+    CHECK(scan_finds(2));
     library_scan(sub);
-    while (!scan_done()) {}
-    CHECK(search("", name, sizeof name) == 1);
+    CHECK(scan_finds(1));
     library_scan("/nonexistent");
     library_shutdown(); /* while busy */
 
@@ -821,6 +833,33 @@ static bool send_data(int fd, const void *data, size_t n)
 }
 static bool send_text(int fd, const char *s) { return send_data(fd, s, strlen(s)); }
 
+/* Plays the station directory. The searches name what should come back. */
+static void serve_directory(int fd, const char *q)
+{
+#define ONE "{\"name\":\" Jazz \\\"One\\\" \",\"url\":\"http://a/1\",\"votes\":5,\"tags\":\"jazz,smooth,night,late\",\"country\":\"x\"," \
+            "\"countrycode\":\"FI\",\"codec\":\"MP3\",\"bitrate\":128,\"hls\":0,\"geo\":{\"a\":[1,{\"b\":\"]\"}],\"c\":null}}"
+#define TWO "{ \"codec\" : \"FLAC\", \"bitrate\" : 1411 , \"url\" : \"https://b/2\", \"name\" : \"Y\\u00f6\\ud83c\\udfb5\\u0007\\ud800!\"," \
+            " \"tags\" : \"smooth jazz\", \"country\" : \"Atlantis\", \"countrycode\" : \"\", \"hls\" : 0 }"
+#define BAD "{\"name\":\"Jazz A\",\"url\":\"http://a/3\",\"codec\":\"AAC\",\"hls\":0},{\"name\":\"Jazz B\",\"url\":\"http://a/4\"," \
+            "\"codec\":\"MP3\",\"hls\":1},{\"name\":\"Jazz C\",\"url\":\"ftp://a/5\",\"codec\":\"MP3\"},{},{\"url\":\"http://a/ 6\",\"codec\":\"MP3\"}"
+    static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+    if (strstr(q, "&name=silent")) {
+        char c;
+        recv(fd, &c, 1, 0);
+        return;
+    }
+    send_text(fd, head);
+    if (strstr(q, "&name=damaged")) send_text(fd, "[" ONE ",{\"name\":\"cut o");
+    else if (strstr(q, "&name=aac")) send_text(fd, "[{\"name\":\"aac\",\"url\":\"http://a/3\",\"codec\":\"AAC+\",\"hls\":0}]");
+    else if (strstr(q, "&countrycode=FI")) send_text(fd, "[" ONE "]");
+    else if (strstr(q, "&name=jazz ")) send_text(fd, " [ " BAD " , " ONE " ] ");
+    else if (strstr(q, "&tagList=smooth%2Cjazz ") || strstr(q, "&tagList=jazz ")) send_text(fd, "[" TWO "," ONE "]");
+    else send_text(fd, "[]");
+#undef ONE
+#undef TWO
+#undef BAD
+}
+
 static void *serve(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -861,6 +900,8 @@ static void *serve(void *arg)
         send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: audio/aacp\r\nicy-name: x\r\n\r\n\xff\xf1xxxxxxxx");
     } else if (PATH("/garbage")) {
         send_text(fd, "SSH-2.0-OpenSSH\r\n");
+    } else if (!strncmp(q, "GET /json/stations/search?", 26)) {
+        serve_directory(fd, q);
     } else if (PATH("/silent")) {
         recv(fd, q, 1, 0);
     } else if (PATH("/radio") || PATH("/once")) { /* breaks off after two songs */
@@ -939,6 +980,77 @@ static void *cancel_soon(void *arg)
     return write(*(int *)arg, &one, sizeof one) == sizeof one ? arg : NULL;
 }
 
+static void check_country(const char *query, const char *code, const char *rest)
+{
+    char got[256];
+    const char *c = stations_country(query, got, sizeof got);
+    if (strcmp(c ? c : "", code) || strcmp(got, rest)) printf("  %s -> %s, %s\n", query, c ? c : "none", got);
+    CHECK(!strcmp(c ? c : "", code) && !strcmp(got, rest));
+}
+
+/* The names that a search finds, separated by "|", or the error. */
+static void check_found(const char *query, const char *want)
+{
+    station_list l = {0};
+    stations_search(query);
+    for (int i = 0; i < 300 && !stations_poll(&l); i++) usleep(10000);
+    buf b = {0};
+    buf_str(&b, l.error);
+    for (size_t i = 0; i < l.n; i++) buf_printf(&b, "%s%s/%s/%s", i ? "|" : "", l.v[i].name, l.v[i].about, l.v[i].format);
+    if (!l.n && l.unsupported) buf_str(&b, "unsupported");
+    if (strcmp(b.p, want)) printf("  %s: %s\n", query, b.p);
+    CHECK(!strcmp(b.p, want) && !stations_busy());
+    free(b.p);
+    station_list_free(&l);
+}
+
+static void test_directory(void)
+{
+    check_country("suomi", "FI", "");
+    check_country(" Radio  SUOMI, rock ", "FI", "radio rock");
+    check_country("fi", "FI", "");
+    check_country("NZ", "NZ", "");
+    check_country("no jazz", "", "no jazz");
+    check_country("jazz new zealand", "NZ", "jazz");
+    check_country("South Korea", "KR", "");
+    check_country("\xc3\x96sterreich", "AT", "");
+    check_country("T\xc3\x9cRK\xc4\xb0YE", "TR", "");
+    check_country("\xd0\xa0\xd0\xbe\xd1\x81\xd1\x81\xd0\xb8\xd1\x8f", "RU", "");
+    check_country("finlandia", "", "finlandia");
+    check_country("", "", "");
+    CHECK(!strcmp(stations_country_name("BA"), "Bosnia and Herzegovina") && !*stations_country_name("XX"));
+    setenv("LC_ALL", "fi_FI.UTF-8", 1);
+    CHECK(stations_home() && !strcmp(stations_home(), "FI"));
+    stations_server = server_url;
+    stations_init();
+    check_found("", "Jazz \"One\"/jazz, smooth, night/MP3 128"); /* in the country of the locale */
+    setenv("LC_ALL", "C.UTF-8", 1);
+    CHECK(!stations_home());
+    check_found("", "");
+    check_found("finland", "Jazz \"One\"/jazz, smooth, night/MP3 128");
+    check_found("jazz", "Jazz \"One\"/Finland \xc2\xb7 jazz, smooth, night/MP3 128|"
+                        "Y\xc3\xb6\xf0\x9f\x8e\xb5 \xef\xbf\xbd!/Atlantis \xc2\xb7 smooth jazz/FLAC");
+    check_found("Smooth Jazz", "Y\xc3\xb6\xf0\x9f\x8e\xb5 \xef\xbf\xbd!/Atlantis \xc2\xb7 smooth jazz/FLAC|"
+                               "Jazz \"One\"/Finland \xc2\xb7 jazz, smooth, night/MP3 128");
+    check_found("jazz suomi", "Jazz \"One\"/jazz, smooth, night/MP3 128");
+    check_found("aac", "unsupported");
+    check_found("damaged", "the answer is damaged");
+    /* A new search does not wait for the old one, and neither does the end. */
+    uint64_t start = now_ns();
+    stations_search("silent");
+    usleep(100000);
+    check_found("finland", "Jazz \"One\"/jazz, smooth, night/MP3 128");
+    stations_search("silent");
+    usleep(100000);
+    stations_shutdown();
+    CHECK(now_ns() - start < 1000000000u);
+    stations_init();
+    stations_server = "http://127.0.0.1:1";
+    check_found("x", "cannot connect to 127.0.0.1: Connection refused");
+    stations_shutdown();
+    unsetenv("LC_ALL");
+}
+
 static bool wait_song(const char *title, int ms)
 {
     for (; ms > 0; ms -= 10, usleep(10000)) {
@@ -981,6 +1093,7 @@ static void test_stations(void)
     pthread_join(helper, NULL);
     close(cancel);
 
+    test_directory();
     make_song(&songs[0], 1, "First");
     make_song(&songs[1], 2, "Second");
     char radio[128], once[128], silent[128];

@@ -7,7 +7,8 @@ source, so there is nothing to install besides the program itself.
 ![Main view: folders, play queue and spectrum, Midnight theme](docs/screenshots/main.png)
 
 - **Formats:** MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF
-- **Internet radio** over http and https, with the name of the song that is playing
+- **Internet radio** over http and https, with the name of the song that is playing and
+  a search for stations by country, name or style
 - **Gapless playback** between tracks with the same sample rate, and an optional
   crossfade that leaves albums alone
 - **Ten-band equalizer** with presets; changes are heard and seen at once
@@ -87,6 +88,7 @@ Press `?` in the program for all keys. The most important ones:
 | `s` `r`         | shuffle, repeat                                             |
 | `1` `2` `3` `4` | files, playlists, queue, visualizer; `Tab` switches panels  |
 | `5` `6`         | search the music library, show the lyrics                   |
+| `7`             | find radio stations                                         |
 | `*`             | add to the favourites, or remove from them                  |
 | `e` `E`         | equalizer, turn it on or off                                |
 | `X`             | crossfade                                                   |
@@ -114,10 +116,20 @@ minute.
 
 ### Internet radio
 
-Press `o` and paste the address of a station, or give it on the command line. Both
-the address of the stream itself and that of an `.m3u` or `.pls` file on a web server
-work. The station joins the queue under the name that it gives itself, and the bottom
-line shows the current song if the station announces it.
+`7` finds stations. Type a country, a name or a style, or several of them, and press
+`Enter`: `finland`, `suomi`, `jazz` or `france rock`. Countries are understood in
+English and in their own language, and as a code of two letters if nothing else is
+typed. Without any words the search shows what is popular in the country of your
+locale. In the results `Enter` plays a station, `a` adds it to the queue and `/`
+changes the search.
+
+The stations come from the public directory [radio-browser.info](https://www.radio-browser.info).
+Those that dcamp cannot play, because they use AAC or HLS, are left out.
+
+If you know the address of a station, press `o` and paste it, or give it on the
+command line. Both the address of the stream itself and that of an `.m3u` or `.pls`
+file on a web server work. The station joins the queue under the name that it gives
+itself, and the bottom line shows the current song if the station announces it.
 
 ![Radio stations in the queue, with the current song in the bottom line](docs/screenshots/radio.png)
 
@@ -220,8 +232,9 @@ gradient3    = #f0e08a
 - AAC/M4A and WMA are not supported. That includes radio stations that send AAC and
   those that use HLS (addresses ending in `.m3u8`). Many of them also offer an MP3
   stream.
-- dcamp goes online only to play a station. It tells the server its own name and
-  version, nothing else. The certificates of https stations are checked.
+- dcamp goes online only to play a station or when you search for one. It tells the
+  server its own name and version, and the directory also gets your search words, or
+  your country if you search without words. The certificates of https servers are checked.
 - The player does not resample. If neighbouring tracks have different sample
   rates, the sound device is reopened between them, which causes a short pause.
 - Loudness is evened out only for files that carry ReplayGain or R128 tags. The

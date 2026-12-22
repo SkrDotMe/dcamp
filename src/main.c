@@ -143,14 +143,15 @@ static void run(int sig_fd)
         int timeout = next_timeout(next_frame, animate);
         if (esc_wait) timeout = timeout < 0 ? 25 : MIN(timeout, 25);
 
-        struct pollfd p[5 + 1 + REMOTE_FDS] = {
+        struct pollfd p[6 + 1 + REMOTE_FDS] = {
             {STDIN_FILENO, POLLIN, 0},
             {sig_fd, POLLIN, 0},
             {player_event_fd(), POLLIN, 0},
             {worker_event_fd(), POLLIN, 0},
             {library_event_fd(), POLLIN, 0},
+            {stations_event_fd(), POLLIN, 0},
         };
-        int n = 5, bus = n;
+        int n = 6, bus = n;
         n += mpris_fds(p + n);
         int remote = n;
         n += remote_fds(p + n);
@@ -169,6 +170,7 @@ static void run(int sig_fd)
         if (p[2].revents) drain(p[2].fd);
         if (p[3].revents) drain(p[3].fd);
         if (p[4].revents) drain(p[4].fd);
+        if (p[5].revents) drain(p[5].fd);
         if (p[0].revents && !term_read()) break;
 
         bool flush_esc = esc_wait && !p[0].revents;
@@ -349,6 +351,7 @@ int main(int argc, char **argv)
     app_init();
     worker_init();
     library_init();
+    stations_init();
     if (sig_fd < 0 || !player_init(null_output)) {
         fputs(APP_NAME ": cannot start the player\n", stderr);
         return 1;
@@ -394,6 +397,7 @@ int main(int argc, char **argv)
     mpris_shutdown();
     worker_shutdown();
     library_shutdown();
+    stations_shutdown();
     player_shutdown();
     app_free();
     return 0;

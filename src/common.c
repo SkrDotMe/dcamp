@@ -227,6 +227,7 @@ uint32_t cp_fold(uint32_t c)
         (c >= 0x410 && c <= 0x42f))
         return c + 32;
     if (c >= 0x400 && c <= 0x40f) return c + 80;
+    if (c == 0x130) return 'i'; /* the Turkish capital with a dot */
     if ((c >= 0x100 && c <= 0x137) || (c >= 0x14a && c <= 0x177) || (c >= 0x1e00 && c <= 0x1eff))
         return c | 1;
     if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)) return c + (c & 1);

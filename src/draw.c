@@ -144,9 +144,11 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
         else scr_field_right(x, y, num_w, num, sub);
         x += num_w + 1;
         char label[1024];
-        if (columns && k->title && k->artist) {
+        const radio_station *s = l == &A.radio && (size_t)i < A.stations.n ? &A.stations.v[i] : NULL;
+        const char *second = s ? s->about : k->artist;
+        if (columns && k->title && second) {
             scr_field(x, y, text_w - artist_w - 1, k->title, st);
-            scr_field(x + text_w - artist_w, y, artist_w - 1, k->artist, sub);
+            scr_field(x + text_w - artist_w, y, artist_w - 1, second, sub);
         } else {
             track_label(k, label, sizeof label);
             scr_field(x, y, text_w - 1, label, st);
@@ -156,7 +158,7 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
             format_time(t, sizeof t, k->duration + 0.5);
             scr_field_right(at, y, time_w, t, sub);
         } else if (path_is_url(k->path)) {
-            scr_field_right(at, y, time_w, "radio", sub);
+            scr_field_right(at, y, time_w, s ? s->format : "radio", sub);
         }
         if (stats_liked(k->path)) scr_put(at - 1, y, 0x2605, (style){TH.accent2, st.bg, 0});
     }
@@ -189,6 +191,31 @@ static void draw_search(rect r, bool focused)
     const char *const searched[] = {scanning ? "Scanning ..." : "Nothing found in", folder, "",
                                     "/  change the search", "L  in the files chooses another folder"};
     if (A.library) empty_text(inner(r), searched, 5);
+    else empty_text(inner(r), none, 3);
+}
+
+static void draw_radio(rect r, bool focused)
+{
+    char title[300], note[64];
+    bool busy = stations_busy();
+    const char *home = stations_home();
+    if (*A.radio_query) snprintf(title, sizeof title, "Radio: %s", A.radio_query);
+    else if (A.radio_asked) snprintf(title, sizeof title, "Popular radio%s%s", home ? ": " : "", home ? stations_country_name(home) : "");
+    else snprintf(title, sizeof title, "Radio");
+    if (busy) snprintf(note, sizeof note, "searching ...");
+    else snprintf(note, sizeof note, "%d station%s", A.radio.n, A.radio.n == 1 ? "" : "s");
+    draw_tracks(r, &A.radio, &A.radio_view, title, A.radio_asked ? note : "", focused);
+    if (A.radio.n) return;
+    static const char *const start[] = {"Find radio stations", "", "/  type a country, a name or a style:", "finland \xc2\xb7 jazz \xc2\xb7 france rock",
+                                        "", "Without words: what is popular", "", "The search asks radio-browser.info"};
+    static const char *const wait[] = {"Asking radio-browser.info ..."};
+    static const char *const none[] = {"No station found", "", "/  change the search"};
+    static const char *const other[] = {"The stations found use AAC or HLS,", "which cannot be played", "", "/  change the search"};
+    const char *const broken[] = {"The station directory cannot be reached:", A.stations.error, "", "/  try again"};
+    if (busy) empty_text(inner(r), wait, 1);
+    else if (!A.radio_asked) empty_text(inner(r), start, LEN(start));
+    else if (A.stations.error[0]) empty_text(inner(r), broken, 4);
+    else if (A.stations.unsupported) empty_text(inner(r), other, 4);
     else empty_text(inner(r), none, 3);
 }
 
@@ -290,6 +317,8 @@ static void draw_left(rect r)
         }
     } else if (A.left == LEFT_SEARCH) {
         draw_search(r, focused);
+    } else if (A.left == LEFT_RADIO) {
+        draw_radio(r, focused);
     } else if (A.left == LEFT_LYRICS) {
         draw_lyrics(r, focused);
     } else if (A.left == LEFT_PLAYLISTS) {
@@ -340,8 +369,8 @@ static void draw_header(int w)
     style bar = normal();
     int x = 1;
     x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
-    static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics"};
-    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5};
+    static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics", "Radio"};
+    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5, [LEFT_RADIO] = 6};
     int active = A.vis_full ? 3 : A.focus == FOCUS_QUEUE ? 2 : tab_of[A.left];
     for (int i = 0; i < TABS; i++) {
         bool on = i == active;
@@ -511,7 +540,7 @@ static void draw_last_row(int y, int w)
         draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
     } else if (A.left == LEFT_FILES) {
         draw_hints(y, w, "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|5 search|o path|v style|t theme|? help|q quit");
-    } else if (A.left == LEFT_SEARCH) {
+    } else if (A.left == LEFT_SEARCH || A.left == LEFT_RADIO) {
         draw_hints(y, w, "/ search|Enter play|a add|i next up|P to playlist|x mark|\xe2\x86\x90 files|? help|q quit");
     } else if (A.left == LEFT_PLAYLISTS) {
         draw_hints(y, w, "Enter play|\xe2\x86\x92 edit|a add to queue|N new|R rename|d delete|/ find|? help|q quit");

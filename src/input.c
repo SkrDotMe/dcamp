@@ -22,6 +22,7 @@ const help_line help_lines[] = {
     {"1 2 3 4  Tab", "files, playlists, queue, visualizer; switch panel"},
     {"5  F", "search the whole music library"},
     {"6  y", "lyrics of the current track"},
+    {"7", "find radio stations on the internet"},
     {"v  V", "next / previous visualizer style"},
     {"f  b", "full screen visualizer, show or hide its panel"},
     {"t", "choose a theme with live preview"},
@@ -42,6 +43,10 @@ const help_line help_lines[] = {
     {"Up Down  Enter", "choose a result; return to the list"},
     {"Enter  a  i  P", "then: play, add, add as next, add to a playlist"},
     {"/  Left", "change the search, back to the files"},
+    {NULL, "Radio"},
+    {"type  Enter", "a country, a name or a style, such as: france jazz"},
+    {"Enter alone", "what is popular"},
+    {"Enter  a  *  P", "then: play, add, add to the favourites or a playlist"},
     {NULL, "Queue and open playlist"},
     {"Enter", "play the track"},
     {"x  Ctrl-A", "mark one, mark all; commands act on all marked tracks"},
@@ -473,6 +478,12 @@ static void open_search_prompt(void)
     A.prompt.on_cancel = search_cancelled;
 }
 
+static void open_radio_prompt(void)
+{
+    open_prompt("Find stations:", A.radio_query, app_find_stations);
+    A.prompt.browse = true;
+}
+
 static void open_path_accepted(const char *text)
 {
     if (*text) app_open_path(text);
@@ -503,6 +514,10 @@ static void show_tab(int i)
         if (A.library) open_search_prompt();
     }
     if (i == 5) app_open_lyrics();
+    if (i == 6) {
+        app_open_radio();
+        open_radio_prompt();
+    }
 }
 
 static void go_up(void)
@@ -663,8 +678,9 @@ static void activate(void)
     } else if (A.left == LEFT_LYRICS) {
         A.lyrics_moved = 0;
         if (A.lyrics.synced) app_seek_to(A.lyrics.v[i].time);
-    } else if (A.left == LEFT_SEARCH) {
-        play_now(A.found.v[i]->path, A.found.v[i]);
+    } else if (A.left == LEFT_SEARCH || A.left == LEFT_RADIO) {
+        track *t = app_tracks()->v[i];
+        play_now(t->path, t);
     } else {
         const entry *e = &A.files.v[i];
         if (e->type == ENTRY_UP) {
@@ -711,7 +727,7 @@ static void move_selection(int dir)
     tracklist *l = app_tracks();
     view *v = app_view();
     int i = view_index(v);
-    if (!l || i < 0 || l == &A.found || (l == &A.edit && A.edit_auto)) return;
+    if (!l || i < 0 || l == &A.found || l == &A.radio || (l == &A.edit && A.edit_auto)) return;
     if (v->filter[0]) {
         toast("Clear the filter (Esc) before moving tracks");
         return;
@@ -818,7 +834,7 @@ static bool global_key(const event *ev)
     case 'q': case CTRL('c'): A.quit = true; break;
     case CTRL('l'): scr_invalidate(); break;
     case CTRL('z'): term_suspend(); break;
-    case '1': case '2': case '3': case '4': case '5': case '6': show_tab((int)ev->key - '1'); break;
+    case '1': case '2': case '3': case '4': case '5': case '6': case '7': show_tab((int)ev->key - '1'); break;
     case 'F': show_tab(4); break;
     case 'y': show_tab(5); break;
     case KEY_ESC: escape(); break;
@@ -896,7 +912,7 @@ static bool is_edit_key(uint32_t key)
 static void tracks_key(uint32_t key)
 {
     bool queue = A.focus == FOCUS_QUEUE;
-    if (!queue && A.left == LEFT_SEARCH) { /* results cannot be edited */
+    if (!queue && (A.left == LEFT_SEARCH || A.left == LEFT_RADIO)) { /* results cannot be edited */
         if (key == KEY_LEFT || key == 'h' || key == KEY_BACKSPACE) A.left = LEFT_FILES;
         return;
     }
@@ -974,6 +990,10 @@ static void main_key(const event *ev)
     case '/':
         if (A.focus == FOCUS_LEFT && A.left == LEFT_SEARCH) {
             if (A.library) open_search_prompt();
+            return;
+        }
+        if (A.focus == FOCUS_LEFT && A.left == LEFT_RADIO) {
+            open_radio_prompt();
             return;
         }
         open_prompt("Filter:", v->filter, NULL);

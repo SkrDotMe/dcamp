@@ -133,7 +133,7 @@ static struct {
     decoder *tail; /* the previous track while it fades out */
     float tail_gain;
     uint64_t tail_at, tail_len;
-    uint64_t paused_since;
+    _Atomic uint64_t paused_since;
     enum { LINK_OK, LINK_LOST, LINK_PARKED } link; /* of the last segment, a station */
     int retries;
     uint64_t retry_at;
