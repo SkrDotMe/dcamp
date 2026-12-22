@@ -155,6 +155,8 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
         if (k->duration > 0) {
             format_time(t, sizeof t, k->duration + 0.5);
             scr_field_right(at, y, time_w, t, sub);
+        } else if (path_is_url(k->path)) {
+            scr_field_right(at, y, time_w, "radio", sub);
         }
         if (stats_liked(k->path)) scr_put(at - 1, y, 0x2605, (style){TH.accent2, st.bg, 0});
     }
@@ -234,7 +236,9 @@ static void draw_lyrics(rect r, bool focused)
                                            "from a .lrc file of the same name beside it"};
         static const char *const wait[] = {"Looking for lyrics ..."};
         static const char *const idle[] = {"Nothing playing"};
+        static const char *const radio[] = {"No lyrics for radio stations"};
         if (!A.current) empty_text(in, idle, 1);
+        else if (app_on_air()) empty_text(in, radio, 1);
         else if (A.lyrics_ready) empty_text(in, none, 4);
         else empty_text(in, wait, 1);
         return;
@@ -384,7 +388,9 @@ static void draw_now_playing(int y, int w)
     uint32_t icon = A.st.state == PLAYER_PLAYING ? 0x25b6 : active ? 0x2016 : 0x25a0;
     scr_put(1, y, icon, (style){active ? TH.playing : TH.dim, TH.bg, ATTR_BOLD});
     char info[96] = "";
-    if (active && A.st.info.rate) format_audio(info, sizeof info);
+    bool song = active && app_on_air() && A.st.title[0]; /* the station tells what it plays */
+    if (active && app_on_air() && A.st.waiting) snprintf(info, sizeof info, A.st.id ? "waiting for the station ..." : "connecting ...");
+    else if (active && A.st.info.rate) format_audio(info, sizeof info);
     int right = str_width(info);
     if (right + 30 > w) right = 0;
     int x = 3, end = w - right - 2;
@@ -393,7 +399,8 @@ static void draw_now_playing(int y, int w)
         scr_text(x, y, end - x, "Nothing playing", dim());
     } else {
         char label[1024];
-        if (t->title) snprintf(label, sizeof label, "%s", t->title);
+        if (song) snprintf(label, sizeof label, "%s", A.st.title);
+        else if (t->title) snprintf(label, sizeof label, "%s", t->title);
         else track_label(t, label, sizeof label);
         int n = MIN(str_width(label), end - x);
         scr_field(x, y, n, label, (style){TH.fg, TH.bg, ATTR_BOLD});
@@ -404,6 +411,11 @@ static void draw_now_playing(int y, int w)
         }
         snprintf(label, sizeof label, "%s%s%s%s", t->artist ? "  " : "", t->artist ? t->artist : "",
                  t->album ? " \xc2\xb7 " : "", t->album ? t->album : "");
+        if (song) {
+            char station[500];
+            track_label(t, station, sizeof station);
+            snprintf(label, sizeof label, "  %s", station);
+        }
         if (*label && x + 4 < end) scr_field(x, y, MIN(str_width(label), end - x), label, dim());
     }
     if (right) scr_text(w - right - 1, y, right, info, dim());
@@ -416,6 +428,7 @@ static void draw_progress(int y, int w)
     char a[32], b[32], vol[24];
     format_time(a, sizeof a, pos);
     format_time(b, sizeof b, len);
+    if (app_on_air()) snprintf(b, sizeof b, "live");
     if (A.muted) snprintf(vol, sizeof vol, "muted");
     else snprintf(vol, sizeof vol, "%3d%%", A.volume);
 

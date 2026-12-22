@@ -1,9 +1,17 @@
 /* Unit tests for the parts that work without a terminal or a sound card. */
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <ogg/ogg.h>
+#include <opus.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +24,7 @@
 #include "player.h"
 #include "playlist.h"
 #include "stats.h"
+#include "stream.h"
 #include "tags.h"
 
 static int checks, failures;
@@ -162,7 +171,7 @@ static void test_playlist_files(void)
 {
     char *path = path_join(dir, "list.m3u8");
     const char *text = "\xef\xbb\xbf#EXTM3U\r\n#EXTINF:65,Some Artist - Song\r\nsub/song.mp3\r\n"
-                       "http://example.com/stream\r\n\r\nfile:///x/a%20b.opus\n/abs/\xc3\xa4.flac";
+                       "rtsp://example.com/stream\r\n\r\nfile:///x/a%20b.opus\n/abs/\xc3\xa4.flac";
     CHECK(write_file(path, text, strlen(text)));
     tracklist l = {0}, again = {0};
     CHECK(playlist_load(&l, path));
@@ -755,6 +764,314 @@ static void test_player(void)
     free(a), free(b), free(c), free(bad);
 }
 
+/* ------------------------------------------------------------- stations --- */
+
+static buf songs[2]; /* two seconds of Ogg Opus each */
+static int server_fd;
+static char server_url[64];
+static _Atomic int visits;
+
+static void flush_pages(ogg_stream_state *os, buf *out, bool all)
+{
+    ogg_page p;
+    while (all ? ogg_stream_flush(os, &p) : ogg_stream_pageout(os, &p)) {
+        buf_add(out, p.header, (size_t)p.header_len);
+        buf_add(out, p.body, (size_t)p.body_len);
+    }
+}
+
+static void make_song(buf *out, int serial, const char *title)
+{
+    int e;
+    OpusEncoder *enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &e);
+    ogg_stream_state os;
+    ogg_stream_init(&os, serial);
+    static const uint8_t head[] = "OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00";
+    buf comment = {0};
+    buf_str(&comment, "OpusTags");
+    put32(&comment, 1), buf_str(&comment, "x"), put32(&comment, 1), put32(&comment, (unsigned)strlen(title) + 6);
+    buf_printf(&comment, "TITLE=%s", title);
+    ogg_stream_packetin(&os, &(ogg_packet){.packet = (uint8_t *)head, .bytes = 19, .b_o_s = 1});
+    flush_pages(&os, out, true);
+    ogg_stream_packetin(&os, &(ogg_packet){.packet = (uint8_t *)comment.p, .bytes = (long)comment.n, .packetno = 1});
+    flush_pages(&os, out, true);
+    for (int i = 0; i < 100; i++) {
+        static float pcm[960 * 2];
+        uint8_t data[1500];
+        for (int k = 0; k < 960; k++) pcm[k * 2] = pcm[k * 2 + 1] = 0.3f * sinf((float)(i * 960 + k) * 0.06f);
+        int n = opus_encode_float(enc, pcm, 960, data, sizeof data);
+        ogg_stream_packetin(&os, &(ogg_packet){.packet = data, .bytes = n, .e_o_s = i == 99,
+                                               .granulepos = (i + 1) * 960, .packetno = i + 2});
+        flush_pages(&os, out, i % 10 == 9);
+    }
+    flush_pages(&os, out, true);
+    ogg_stream_clear(&os);
+    opus_encoder_destroy(enc);
+    free(comment.p);
+}
+
+static bool send_data(int fd, const void *data, size_t n)
+{
+    for (const char *p = data; n;) {
+        ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
+        if (r <= 0) return false;
+        p += r, n -= (size_t)r;
+    }
+    return true;
+}
+static bool send_text(int fd, const char *s) { return send_data(fd, s, strlen(s)); }
+
+static void *serve(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    char q[2048];
+    size_t n = 0;
+    for (ssize_t r; n < sizeof q - 1 && (r = recv(fd, q + n, sizeof q - 1 - n, 0)) > 0;) {
+        n += (size_t)r;
+        q[n] = 0;
+        if (strstr(q, "\r\n\r\n")) break;
+    }
+    q[n] = 0;
+#define PATH(p) (!strncmp(q, "GET " p " ", sizeof p + 4))
+    if (PATH("/icy")) { /* metadata in the middle of the words */
+        send_text(fd, "ICY 200 OK\r\nicy-name: Caf\xe9 \x01Radio\r\nicy-br: 128,128\r\nicy-metaint: 5\r\n\r\n");
+        char meta[33] = "\x02StreamTitle='It's - ok';x"; /* padded to twice 16 bytes */
+        send_text(fd, "hello");
+        send_data(fd, meta, sizeof meta);
+        send_data(fd, "world\0again", 11);
+    } else if (PATH("/chunked")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: Audio/MPEG; x=y\r\n\r\n4;a=b\r\nabcd\r\nA\r\n");
+        usleep(20000);
+        send_text(fd, "efghijklmn\r\n0\r\n\r\n");
+    } else if (PATH("/length")) {
+        send_text(fd, "HTTP/1.0 200 OK\nContent-Length: 3\n\nabcdef");
+    } else if (PATH("/moved")) {
+        send_text(fd, "HTTP/1.1 302 Found\r\nLocation: lists/a.pls?x=1#y\r\n\r\n");
+    } else if (PATH("/lists/a.pls?x=1")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\n\r\n[playlist]\r\nNumberOfEntries=1\r\nFile1=b.m3u\r\nTitle1=x\r\n");
+    } else if (PATH("/lists/b.m3u")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\n\r\n#EXTM3U\n#EXTINF:-1,x\n\n/icy\n");
+    } else if (PATH("/loop")) {
+        send_text(fd, "HTTP/1.1 301 Moved\r\nLocation: /loop\r\n\r\n");
+    } else if (PATH("/hls")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n\r\n#EXTM3U\n#EXT-X-VERSION:3\nx.ts\n");
+    } else if (PATH("/page")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html>");
+    } else if (PATH("/aac")) {
+        send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: audio/aacp\r\nicy-name: x\r\n\r\n\xff\xf1xxxxxxxx");
+    } else if (PATH("/garbage")) {
+        send_text(fd, "SSH-2.0-OpenSSH\r\n");
+    } else if (PATH("/silent")) {
+        recv(fd, q, 1, 0);
+    } else if (PATH("/radio") || PATH("/once")) { /* breaks off after two songs */
+        atomic_fetch_add(&visits, 1);
+        send_text(fd, PATH("/once") ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" : "HTTP/1.1 200 OK\r\nicy-name: Test FM\r\n\r\n");
+        for (int i = 0; i < 2; i++) {
+            char size[32];
+            snprintf(size, sizeof size, "%zx\r\n", songs[i].n);
+            if (PATH("/once")) send_text(fd, size);
+            if (!send_data(fd, songs[i].p, songs[i].n)) break;
+            if (PATH("/once")) send_text(fd, "\r\n");
+        }
+        if (PATH("/once")) send_text(fd, "0\r\n\r\n");
+    } else {
+        send_text(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    }
+#undef PATH
+    close(fd);
+    return NULL;
+}
+
+static void *serve_all(void *arg)
+{
+    (void)arg;
+    pthread_t t[256];
+    int n = 0;
+    for (int fd; n < 256 && (fd = accept(server_fd, NULL, NULL)) >= 0;)
+        pthread_create(&t[n++], NULL, serve, (void *)(intptr_t)fd);
+    while (n) pthread_join(t[--n], NULL);
+    return NULL;
+}
+
+static stream *visit(const char *path, int cancel, const char **err)
+{
+    char url[128];
+    snprintf(url, sizeof url, "%s%s", server_url, path);
+    return stream_open(url, cancel, err);
+}
+
+static void check_body(const char *path, const char *want, bool live)
+{
+    const char *err = "";
+    stream *s = visit(path, -1, &err);
+    if (!s) printf("  %s: %s\n", path, err);
+    CHECK(s != NULL);
+    if (!s) return;
+    char got[64] = "", first[3] = "";
+    CHECK(stream_peek(s, first, 2) == 2 && !strncmp(first, want, 2));
+    for (size_t n = 0, r; (r = stream_read(s, got + n, 7)) && n < 50; n += r) got[n + r] = 0;
+    if (strcmp(got, want)) printf("  %s: %s\n", path, got);
+    CHECK(!strcmp(got, want));
+    CHECK(stream_live(s) == live);
+    if (!strcmp(want, "helloworldagain")) {
+        CHECK(!strcmp(stream_name(s), "Caf\xc3\xa9  Radio"));
+        CHECK(!strcmp(stream_title(s), "It's - ok"));
+        CHECK(stream_kbps(s) == 128);
+    }
+    stream_close(s);
+}
+
+static void check_refused(const char *path, const char *want)
+{
+    const char *err = "";
+    char url[128];
+    snprintf(url, sizeof url, "%s%s", server_url, path);
+    decoder *d = decoder_open(url, -1, &err);
+    if (d || !strstr(err, want)) printf("  %s: %s\n", path, err);
+    CHECK(!d && strstr(err, want));
+    decoder_close(d);
+}
+
+static void *cancel_soon(void *arg)
+{
+    uint64_t one = 1;
+    usleep(100000);
+    return write(*(int *)arg, &one, sizeof one) == sizeof one ? arg : NULL;
+}
+
+static bool wait_song(const char *title, int ms)
+{
+    for (; ms > 0; ms -= 10, usleep(10000)) {
+        player_status s;
+        player_get_status(&s);
+        if (!strcmp(s.title, title) && !s.waiting) return true;
+    }
+    return false;
+}
+
+static void test_stations(void)
+{
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof a;
+    server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(!bind(server_fd, (struct sockaddr *)&a, sizeof a) && !listen(server_fd, 16) &&
+          !getsockname(server_fd, (struct sockaddr *)&a, &n));
+    snprintf(server_url, sizeof server_url, "http://127.0.0.1:%d", ntohs(a.sin_port));
+    pthread_t server, helper;
+    pthread_create(&server, NULL, serve_all, NULL);
+
+    CHECK(path_is_url("http://a") && path_is_url("HTTPS://a/b") && !path_is_url("http:///x") && !path_is_url("/http://a"));
+    check_body("/icy", "helloworldagain", true);
+    check_body("/chunked", "abcdefghijklmn", false);
+    check_body("/length", "abc", false);
+    check_body("/moved", "helloworldagain", true);
+    check_refused("/loop", "too many");
+    check_refused("/hls", "HLS");
+    check_refused("/page", "web page");
+    check_refused("/aac", "AAC");
+    check_refused("/garbage", "not an answer");
+    check_refused("/none", "404");
+    const char *err = "";
+    CHECK(!stream_open("http://127.0.0.1:1/", -1, &err) && strstr(err, "connect"));
+    CHECK(!stream_open("http://a b/", -1, &err) && !stream_open("http://a:99999/", -1, &err) && strstr(err, "valid"));
+    int cancel = eventfd(0, EFD_CLOEXEC);
+    pthread_create(&helper, NULL, cancel_soon, &cancel);
+    uint64_t start = now_ns();
+    CHECK(!visit("/silent", cancel, &err) && err == stream_cancelled && now_ns() - start < 1000000000u);
+    pthread_join(helper, NULL);
+    close(cancel);
+
+    make_song(&songs[0], 1, "First");
+    make_song(&songs[1], 2, "Second");
+    char radio[128], once[128], silent[128];
+    snprintf(radio, sizeof radio, "%s/radio", server_url);
+    snprintf(once, sizeof once, "%s/once", server_url);
+    snprintf(silent, sizeof silent, "%s/silent", server_url);
+    char *file = make_wav("after.wav", 44100, 44100 * 5);
+    if (!player_init(true)) return;
+    player_play(radio, 1, 30, false);
+    CHECK(wait_song("First", 3000));
+    player_status s;
+    player_get_status(&s);
+    CHECK(s.id == 1 && !strcmp(s.station, "Test FM") && s.duration == 0 && s.position < 1.5 && s.info.format == FMT_OPUS);
+    CHECK(fabsf(heard()) <= 0.4f);
+    uint32_t serial = s.serial;
+    player_seek(100); /* has no effect */
+    CHECK(wait_song("Second", 3000));
+    /* The server has closed the connection, so the player opens another one. */
+    CHECK(wait_song("First", 5000) && atomic_load(&visits) >= 2);
+    player_get_status(&s);
+    CHECK(s.serial == serial && s.position > 3 && s.position < 9);
+    /* A long pause disconnects, and the station starts afresh. */
+    player_set_paused(true);
+    usleep(2200000);
+    int before = atomic_load(&visits);
+    usleep(500000);
+    CHECK(atomic_load(&visits) == before);
+    player_set_paused(false);
+    for (int i = 0; i < 300 && s.serial == serial; i++, usleep(10000)) player_get_status(&s);
+    CHECK(wait_song("First", 3000) && atomic_load(&visits) > before);
+    CHECK(s.serial != serial && s.position < 2);
+
+    /* A stream with an end is followed by the next track. */
+    player_play(once, 2, 0, false);
+    player_set_next(file, 3);
+    CHECK(wait_for(2, PLAYER_PLAYING, 0.1, 3000));
+    CHECK(wait_for(3, PLAYER_PLAYING, 0.1, 7000));
+    /* Commands get through although a server keeps the decoder thread waiting. */
+    player_play(silent, 4, 0, false);
+    usleep(200000);
+    player_get_status(&s);
+    CHECK(s.state == PLAYER_PLAYING && s.waiting && !s.id);
+    start = now_ns();
+    player_play(file, 5, 0, false);
+    CHECK(wait_for(5, PLAYER_PLAYING, 0, 1000) && now_ns() - start < 1000000000u);
+    uint32_t id;
+    char msg[200];
+    CHECK(!player_take_error(&id, msg, sizeof msg));
+    player_play(silent, 6, 0, false);
+    usleep(100000);
+    start = now_ns();
+    player_shutdown();
+    CHECK(now_ns() - start < 1000000000u);
+
+    shutdown(server_fd, SHUT_RDWR);
+    pthread_join(server, NULL);
+    close(server_fd);
+    unlink(file);
+    free(file), free(songs[0].p), free(songs[1].p);
+}
+
+/* Stations in playlists and in the listening history. */
+static void test_station_lists(void)
+{
+    char *file = path_join(dir, "radio.m3u8");
+    static const char text[] = "#EXTM3U\n#EXTINF:-1 logo=\"a,b\",One, FM\nhttp://a/1\n#EXTINF:-1,\nhttps://b/2\nmms://c/3\n";
+    tracklist l = {0};
+    write_file(file, text, sizeof text - 1);
+    for (int i = 0; i < 2; i++) { /* also after saving it */
+        CHECK(playlist_load(&l, file) && l.n == 2);
+        CHECK(!strcmp(l.v[0]->path, "http://a/1") && l.v[0]->title && !strcmp(l.v[0]->title, "One, FM"));
+        CHECK(!strcmp(l.v[1]->path, "https://b/2") && !l.v[1]->title);
+        CHECK(tl_remove_missing(&l) == 0);
+        CHECK(playlist_save(&l, file));
+        tl_clear(&l);
+    }
+    char *history = path_join(dir, "history");
+    stats_init(history);
+    stats_name("http://a/1", "Old");
+    stats_like("http://a/1", true);
+    stats_name("http://a/1", "One\tFM");
+    stats_free();
+    stats_init(history);
+    stats_favourites(&l);
+    CHECK(l.n == 1 && !strcmp(l.v[0]->path, "http://a/1") && l.v[0]->title && !strcmp(l.v[0]->title, "One FM"));
+    stats_free();
+    tl_free(&l);
+    unlink(file), unlink(history);
+    free(file), free(history);
+}
+
 int main(void)
 {
     if (!mkdtemp(dir)) return 1;
@@ -772,6 +1089,8 @@ int main(void)
     test_library();
     test_player();
     test_crossfade();
+    test_station_lists();
+    test_stations();
     rmdir(dir);
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;

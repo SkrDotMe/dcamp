@@ -1,15 +1,16 @@
-.TH DCAMP 1 "2026-12-22" "dcamp 1.2.0" "User Commands"
+.TH DCAMP 1 "2026-12-22" "dcamp 1.3.0" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
 .B dcamp
-[\fIoptions\fR] [\fIfile\fR | \fIfolder\fR | \fIplaylist\fR ...]
+[\fIoptions\fR] [\fIfile\fR | \fIfolder\fR | \fIplaylist\fR | \fIaddress\fR ...]
 .br
 .B dcamp
 \fIcommand\fR ...
 .SH DESCRIPTION
 .B dcamp
-plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF files. It offers a file browser,
+plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF files and internet radio stations with
+an http or https address, except those that use AAC or HLS. It offers a file browser,
 a play queue, playlists, an equalizer, lyrics, colour themes and audio visualizers.
 Arguments are added to the queue and played. Without arguments it restores the
 queue and the position of the last session.
@@ -50,7 +51,8 @@ Play silently, without a sound device.
 List themes, visualizers and equalizer presets.
 .TP
 .BR \-p ", " \-\-probe " \fIFILE\fR ..."
-Print information about files and test decoding.
+Print information about files and test decoding. Of a radio station, five seconds
+are decoded.
 .TP
 .BR \-h ", " \-\-help
 Show a summary of the options.
@@ -78,7 +80,7 @@ Fade the music out and pause when the time is up. \fBtrack\fR stops after the
 current track and \fBoff\fR cancels the timer.
 .TP
 .BR \-\-add " \fIFILE\fR ..."
-Add files, folders or playlists to the queue.
+Add files, folders, playlists or radio stations to the queue.
 .TP
 .B \-\-status
 Print what is playing, one \fIkey\fR=\fIvalue\fR per line.

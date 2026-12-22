@@ -181,9 +181,14 @@ static void put_metadata(buf *b)
             dbus_put_signature(b, "x");
             dbus_put_i64(b, track_length());
         }
-        if (!t->title) track_label(t, label, sizeof label);
+        bool song = app_on_air() && A.st.title[0];
+        track_label(t, label, sizeof label);
         put_key(b, "xesam:title");
-        put_text(b, t->title ? t->title : label);
+        put_text(b, song ? A.st.title : t->title ? t->title : label);
+        if (song) { /* the closest thing to a field for the station */
+            put_key(b, "xesam:album");
+            put_text(b, label);
+        }
         if (t->artist) {
             const char *one[] = {t->artist};
             put_key(b, "xesam:artist");
@@ -198,7 +203,7 @@ static void put_metadata(buf *b)
             dbus_put_signature(b, "i");
             dbus_put_u32(b, (uint32_t)t->number);
         }
-        char *uri = file_uri(t->path);
+        char *uri = path_is_url(t->path) ? xstrdup(t->path) : file_uri(t->path);
         put_key(b, "xesam:url");
         put_text(b, uri);
         free(uri);
@@ -220,7 +225,7 @@ static const char *loop_status(void)
 }
 
 static bool can_go(void) { return A.queue.n > 0; }
-static bool can_seek(void) { return A.st.state != PLAYER_STOPPED; }
+static bool can_seek(void) { return A.st.state != PLAYER_STOPPED && !app_on_air(); }
 
 static const char *const root_props[] = {
     "CanQuit", "CanRaise", "HasTrackList", "Identity", "SupportedUriSchemes", "SupportedMimeTypes",
@@ -233,7 +238,7 @@ static const char *const player_props[] = {
 /* Appends the property as a variant. Returns false if there is none. */
 static bool put_property(buf *b, const char *iface, const char *name)
 {
-    static const char *const schemes[] = {"file"};
+    static const char *const schemes[] = {"file", "http", "https"};
     static const char *const types[] = {"audio/mpeg", "audio/ogg",   "audio/opus", "audio/vorbis",
                                         "audio/flac", "audio/x-wav", "audio/x-aiff"};
 #define IS(s) (!strcmp(name, s))
@@ -348,6 +353,10 @@ static const char introspection[] =
 
 static bool open_uri(const char *uri)
 {
+    if (path_is_url(uri)) {
+        app_open_path(uri);
+        return true;
+    }
     if (strncmp(uri, "file://", 7)) return false;
     char *path = xstrdup(uri + 7);
     percent_decode(path);
@@ -390,7 +399,7 @@ static bool player_method(const dbus_header *h, dbus_reader *r, const char *memb
         if (!r->bad && !strcmp(want, id) && at >= 0 && at <= track_length()) app_seek_to((double)at / 1e6);
     } else if (IS("OpenUri")) {
         if (!open_uri(dbus_get_string(r))) {
-            reply_error(h, "InvalidArgs", "Only readable local files are supported");
+            reply_error(h, "InvalidArgs", "Only readable local files and http addresses are supported");
             return true;
         }
     } else {

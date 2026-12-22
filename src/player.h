@@ -6,6 +6,10 @@
  * with equal sample rates follow each other without a gap, and the device is
  * opened at the rate of the file so that dcamp itself never resamples. If
  * asked to, the end of a track is mixed into the beginning of the next one.
+ *
+ * The path of a track may also be the address of a radio station. Such a track
+ * cannot be sought, a pause disconnects it after a moment, and a connection
+ * that breaks down is opened again.
  */
 #ifndef PLAYER_H
 #define PLAYER_H
@@ -28,6 +32,9 @@ typedef struct {
     bool leveled;    /* ReplayGain is on and the file has loudness tags */
     float gain_db;   /* change that it makes */
     const char *backend; /* "PulseAudio", "ALSA", ... */
+    bool waiting;      /* connecting to a station, or it sends too slowly */
+    char station[128]; /* as it calls itself, "" if unknown */
+    char title[256];   /* the song that is audible now, "" if unknown */
 } player_status;
 
 /* null_output discards the audio in real time (no sound card needed). */

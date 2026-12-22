@@ -63,7 +63,9 @@ static void status(buf *out)
     static const char *const repeats[] = {"off", "all", "one"};
     const track *t = A.current;
     put_field(out, "state", states[A.st.busy ? PLAYER_PLAYING : A.st.state]);
-    put_field(out, "title", t ? t->title : NULL);
+    bool song = app_on_air() && A.st.title[0];
+    put_field(out, "title", song ? A.st.title : t ? t->title : NULL);
+    if (app_on_air()) put_field(out, "station", t->title ? t->title : A.st.station);
     put_field(out, "artist", t ? t->artist : NULL);
     put_field(out, "album", t ? t->album : NULL);
     put_field(out, "file", t ? t->path : NULL);
@@ -86,7 +88,7 @@ static bool execute(const char *cmd, strlist *add, buf *out)
     arg = arg ? arg + 1 : "";
 #define IS(s) (len == sizeof(s) - 1 && !memcmp(cmd, s, len))
     if (IS("add")) {
-        if (arg[0] != '/' || access(arg, R_OK)) {
+        if (!path_is_url(arg) && (arg[0] != '/' || access(arg, R_OK))) {
             buf_printf(out, "cannot read %s\n", arg);
             return false;
         }

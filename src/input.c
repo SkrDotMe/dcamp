@@ -35,7 +35,7 @@ const help_line help_lines[] = {
     {"a  i", "add to the queue, add as the next track"},
     {"A", "play this folder from the cursor on (new queue)"},
     {"P", "add to a playlist"},
-    {"o  ~  .", "open a path, go home, show hidden files"},
+    {"o  ~  .", "open a path or radio address, go home, hidden files"},
     {"L", "make this folder the library that 5 searches"},
     {NULL, "Search"},
     {"type", "words from title, artist, album or path, in any order"},

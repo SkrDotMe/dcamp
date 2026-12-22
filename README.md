@@ -7,6 +7,7 @@ source, so there is nothing to install besides the program itself.
 ![Main view: folders, play queue and spectrum, Midnight theme](docs/screenshots/main.png)
 
 - **Formats:** MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF
+- **Internet radio** over http and https, with the name of the song that is playing
 - **Gapless playback** between tracks with the same sample rate, and an optional
   crossfade that leaves albums alone
 - **Ten-band equalizer** with presets; changes are heard and seen at once
@@ -34,10 +35,11 @@ source, so there is nothing to install besides the program itself.
 
 | | |
 |---|---|
+| ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "Nord" theme |
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
 | ![Fire](docs/screenshots/fire.png) Full-screen fire, "Ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "Synthwave" theme |
 
-Captured in Windows Terminal running Ubuntu. The artists and tracks are made up.
+Captured in Windows Terminal running Ubuntu. The artists, tracks and lyrics are made up.
 
 ## Build and install
 
@@ -59,12 +61,16 @@ sudo make install          # /usr/local/bin/dcamp and the manual page
 
 The binary links only to libc and libm. Sound goes to PulseAudio, PipeWire
 (through its PulseAudio service), ALSA or JACK, whichever is found at run time.
+Radio stations with an https address need OpenSSL 1.1 or 3, which practically every
+distribution installs by default. It is loaded when the first such station is
+played; everything else works without it.
 
 ## Use
 
 ```sh
 dcamp                          # continue where you left off
 dcamp ~/Music/Album song.opus  # add to the queue and play
+dcamp https://example.com/live.mp3   # listen to a radio station
 dcamp --theme Gruvbox --visualizer Fire
 dcamp --probe song.mp3         # show file details and test decoding
 ```
@@ -92,7 +98,7 @@ Press `?` in the program for all keys. The most important ones:
 **In the file browser,** `Enter` opens a folder or plays a file, and
 `Backspace` goes up. `a` adds the file or a whole folder tree to the queue, `i`
 plays it next, and `A` plays the current folder from the cursor on. `P` adds to
-a playlist and `o` opens a typed path, with `Tab` completion.
+a playlist and `o` opens a typed path, with `Tab` completion, or a radio address.
 
 **In the queue and in playlists,** `x` marks tracks, and every command then acts
 on all marked ones. `d` removes, `J` and `K` move, `S` sorts or removes
@@ -102,7 +108,21 @@ duplicates, `u` and `U` undo and redo. `w` saves the queue as a playlist.
 editing. Changes are saved immediately. `N`, `R` and `d` create, rename and
 delete. The three lists with a star make themselves: your favourites, the 200
 most played tracks and the 200 that were added to the library last. A track counts
-as played when half of it, or four minutes, has been heard.
+as played when half of it, or four minutes, has been heard; a radio station after one
+minute.
+
+### Internet radio
+
+Press `o` and paste the address of a station, or give it on the command line. Both
+the address of the stream itself and that of an `.m3u` or `.pls` file on a web server
+work. The station joins the queue under the name that it gives itself, and the bottom
+line shows the current song if the station announces it.
+
+Stations can be kept like tracks: `*` adds one to the favourites and `P` to a playlist,
+for example one called "Radio". Playlists with stations from other programs work too.
+
+A station cannot be rewound. After a pause it continues with what is on the air then.
+If the connection breaks down, dcamp tries to restore it for about half a minute.
 
 ### Equalizer
 
@@ -194,7 +214,11 @@ gradient3    = #f0e08a
 
 ## Good to know
 
-- AAC/M4A, WMA and network streams are not supported.
+- AAC/M4A and WMA are not supported. That includes radio stations that send AAC and
+  those that use HLS (addresses ending in `.m3u8`). Many of them also offer an MP3
+  stream.
+- dcamp goes online only to play a station. It tells the server its own name and
+  version, nothing else. The certificates of https stations are checked.
 - The player does not resample. If neighbouring tracks have different sample
   rates, the sound device is reopened between them, which causes a short pause.
 - Loudness is evened out only for files that carry ReplayGain or R128 tags. The

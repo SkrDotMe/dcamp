@@ -28,7 +28,8 @@ track *track_new(const char *path);
 track *track_clone(const track *t); /* an independent copy */
 track *track_ref(track *t);
 void track_unref(track *t);
-/* "Artist - Title", or the file name without its extension. */
+/* "Artist - Title", the name or address of a station, or the file name without
+ * its extension. */
 void track_label(const track *t, char *out, size_t n);
 
 typedef struct {

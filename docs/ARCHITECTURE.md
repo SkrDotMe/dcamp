@@ -5,7 +5,7 @@
 | Thread         | Work                                          | Blocks on                 |
 |----------------|-----------------------------------------------|---------------------------|
 | UI (main)      | input, all application state, drawing         | `poll()`                  |
-| Decoder        | opens files, decodes, owns the sound device   | condition variable        |
+| Decoder        | opens files and stations, decodes, owns the sound device | condition variable, network |
 | Audio callback | equalizes and copies samples from the ring buffer | never                 |
 | Worker         | walks folders, reads tags and lyrics          | condition variable        |
 | Library        | keeps the search index up to date             | condition variable        |
@@ -30,6 +30,7 @@ same global CRC table. All threads write identical values, so it is harmless.
 | `player.c`          | ring buffer, decoder thread, sound device                          |
 | `eq.c`              | equalizer: presets, filter design and processing                   |
 | `decoder.c`         | one interface over the bundled decoders                            |
+| `stream.c`          | radio stations: HTTP, TLS, redirects, playlists, song titles       |
 | `tags.c`            | ID3, Vorbis comments and durations, without decoding audio         |
 | `lyrics.c`          | finds lyrics and parses LRC                                        |
 | `stats.c`           | play counts and favourites                                         |
@@ -64,6 +65,27 @@ is the counter modulo the size.
   leaves untouched for 2^15 frames. The callback therefore does no extra work.
   The position is interpolated between callbacks and corrected for the output
   latency, which keeps picture and sound together.
+
+## Radio stations
+
+A station is a track whose path is an address, so the queue, playlists and history
+need few special cases. `stream.c` turns the connection into a plain sequence of audio
+bytes: it follows redirects and playlists, undoes the chunked encoding and removes the
+song titles that Icecast and SHOUTcast servers put between the audio data. In Ogg
+streams every song is a file of its own, and its tags contain the title.
+
+- **TLS** comes from the OpenSSL of the system, loaded with `dlopen()` when it is first
+  needed. Certificates and host names are always verified.
+- **Blocking calls** are only made on the decoder thread. Every wait also watches an
+  event file descriptor, which the UI thread raises to play something else, to stop or
+  to quit. Looking up host names cannot be interrupted, so a detached thread does it.
+- **Buffering:** the callback stays silent until 1.5 seconds have arrived, and again
+  after the buffer has run dry.
+- **Titles** start a new segment, like a new track does, so they change when the song
+  becomes audible and not when its name arrives.
+- **Lost connections** are opened again after 0, 1, 2, 4, 8 and 15 seconds. The clock
+  starts over once ten seconds have been received. While paused, the connection is
+  closed together with the sound device.
 
 ## Loudness
 

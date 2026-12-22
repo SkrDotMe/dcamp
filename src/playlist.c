@@ -6,6 +6,8 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "tags.h"
+
 track *track_new(const char *path)
 {
     static uint32_t next_id;
@@ -51,6 +53,8 @@ void track_label(const track *t, char *out, size_t n)
         snprintf(out, n, "%s - %s", t->artist, t->title);
     } else if (t->title) {
         snprintf(out, n, "%s", t->title);
+    } else if (path_is_url(t->path)) {
+        snprintf(out, n, "%s", strstr(t->path, "//") + 2);
     } else {
         const char *b = path_base(t->path), *e = path_ext(b);
         snprintf(out, n, "%.*s", (int)(*e ? (size_t)(e - b - 1) : strlen(b)), b);
@@ -313,7 +317,7 @@ int tl_remove_missing(tracklist *l)
 {
     int removed = 0;
     for (int i = 0; i < l->n; i++) {
-        bool gone = l->v[i]->bad || access(l->v[i]->path, R_OK) != 0;
+        bool gone = !path_is_url(l->v[i]->path) && (l->v[i]->bad || access(l->v[i]->path, R_OK));
         l->v[i]->marked = gone;
         removed += gone;
     }
@@ -329,6 +333,19 @@ bool playlist_is_name(const char *name)
     return !strcasecmp(e, "m3u") || !strcasecmp(e, "m3u8");
 }
 
+/* The name in "#EXTINF:-1 logo="a,b",Name", or NULL. */
+static const char *entry_name(const char *line)
+{
+    bool quoted = false;
+    for (; *line; line++) {
+        if (*line == '"') quoted = !quoted;
+        if (*line == ',' && !quoted) break;
+    }
+    if (!*line) return NULL;
+    line += 1 + strspn(line + 1, " \t");
+    return *line ? line : NULL;
+}
+
 bool playlist_load(tracklist *l, const char *path)
 {
     size_t len;
@@ -337,27 +354,33 @@ bool playlist_load(tracklist *l, const char *path)
     char *dir = path_dir(path), *p = text;
     if (!strncmp(p, "\xef\xbb\xbf", 3)) p += 3;
     float secs = 0;
+    const char *name = NULL;
     char *save;
     for (char *line = strtok_r(p, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
         if (!strncmp(line, "#EXTINF:", 8)) {
             secs = strtof(line + 8, NULL);
+            name = entry_name(line + 8);
             continue;
         }
         if (*line == '#' || !*line) continue;
+        bool net = path_is_url(line);
         if (!strncmp(line, "file://", 7)) {
             line += 7;
             percent_decode(line);
-        } else if (strstr(line, "://")) {
+        } else if (!net && strstr(line, "://")) {
             secs = 0;
-            continue; /* network streams are not supported */
+            name = NULL;
+            continue; /* another kind of network stream */
         }
-        char *full = path_normalize(line, dir);
+        char *full = net ? xstrdup(line) : path_normalize(line, dir);
         track *t = track_new(full);
-        if (secs > 0) t->duration = secs; /* shown until the tags are read */
+        if (net && name) t->title = text_to_utf8((const uint8_t *)name, strlen(name));
+        if (!net && secs > 0) t->duration = secs; /* shown until the tags are read */
         tl_append(l, t);
         track_unref(t);
         free(full);
         secs = 0;
+        name = NULL;
     }
     free(dir);
     free(text);
@@ -371,8 +394,9 @@ bool playlist_save(const tracklist *l, const char *path)
     for (int i = 0; i < l->n; i++) {
         const track *t = l->v[i];
         if (strpbrk(t->path, "\r\n")) continue; /* not representable in M3U */
-        char label[512];
-        track_label(t, label, sizeof label);
+        char label[512] = "";
+        /* A station that has not told its name yet should still get it later. */
+        if (t->title || !path_is_url(t->path)) track_label(t, label, sizeof label);
         for (char *c = label; *c; c++)
             if (*c == '\n' || *c == '\r') *c = ' ';
         buf_printf(&b, "#EXTINF:%d,%s\n%s\n", t->duration > 0 ? (int)(t->duration + 0.5f) : -1, label, t->path);

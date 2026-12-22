@@ -1,6 +1,7 @@
 #include "decoder.h"
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -13,13 +14,31 @@
 #include <opusfile.h>
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
+void stb_vorbis_set_endless(stb_vorbis *f); /* in third_party/config */
+
+#include "stream.h"
 
 #define MAX_CHANNELS 32
 #define MIX_FRAMES 1024
 #define MP3_SEEK_POINTS 512
 
+/* Splits an Ogg stream where a station begins a new song, because the decoders
+ * for Vorbis and FLAC only know single songs. */
+typedef struct {
+    uint8_t head[27 + 255];
+    size_t at, n;  /* part of `head` that has not been delivered */
+    size_t body;   /* bytes of the page that follow */
+    bool audio;    /* pages after the first one have been seen */
+    bool next;     /* `head` belongs to the next song */
+} ogg_splitter;
+
 struct decoder {
     audio_info info;
+    stream *net; /* NULL for files */
+    ogg_splitter ogg;
+    int64_t net_at; /* bytes that Vorbis has read of this song */
+    int link;       /* song within an Opus stream */
+    char title[256];
     union {
         drmp3 mp3;
         drflac *flac;
@@ -100,8 +119,260 @@ static uint64_t file_size(const char *path)
     return stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
-decoder *decoder_open(const char *path, const char **err)
+/* ------------------------------------------------------------- streams --- */
+
+static size_t net_full(stream *s, uint8_t *out, size_t n)
 {
+    size_t got = 0;
+    for (size_t r; got < n && (r = stream_read(s, out + got, n - got)); got += r) {}
+    return got;
+}
+
+static size_t ogg_read(decoder *d, uint8_t *out, size_t n)
+{
+    ogg_splitter *o = &d->ogg;
+    if (o->next) return 0;
+    if (o->at == o->n && !o->body) {
+        size_t segments;
+        if (net_full(d->net, o->head, 27) != 27 || memcmp(o->head, "OggS", 4)) return 0;
+        segments = o->head[26];
+        if (net_full(d->net, o->head + 27, segments) != segments) return 0;
+        for (size_t i = 0; i < segments; i++) o->body += o->head[27 + i];
+        o->at = 0;
+        o->n = 27 + segments;
+        if (!(o->head[5] & 2)) {
+            o->audio = true;
+        } else if (o->audio) {
+            o->next = true;
+            return 0;
+        }
+    }
+    if (o->at < o->n) {
+        n = MIN(n, o->n - o->at);
+        memcpy(out, o->head + o->at, n);
+        o->at += n;
+        return n;
+    }
+    n = stream_read(d->net, out, MIN(n, o->body));
+    o->body -= n;
+    return n;
+}
+
+static size_t net_read(decoder *d, void *out, size_t n)
+{
+    size_t got = 0;
+    bool ogg = d->ogg.n > 0;
+    for (size_t r; got < n; got += r) {
+        r = ogg ? ogg_read(d, (uint8_t *)out + got, n - got) : stream_read(d->net, (uint8_t *)out + got, n - got);
+        if (!r) break;
+    }
+    return got;
+}
+
+static bool net_skip(decoder *d, int64_t n)
+{
+    char waste[4096];
+    if (n < 0) return false;
+    for (size_t r; n > 0; n -= (int64_t)r)
+        if (!(r = net_read(d, waste, (size_t)MIN(n, (int64_t)sizeof waste)))) return false;
+    return true;
+}
+
+static size_t mp3_read(void *d, void *out, size_t n) { return stream_read(((decoder *)d)->net, out, n); }
+static size_t flac_read(void *d, void *out, size_t n) { return net_read(d, out, n); }
+
+static drflac_bool32 flac_skip(void *d, int offset, drflac_seek_origin origin)
+{
+    return origin == DRFLAC_SEEK_CUR && net_skip(d, offset);
+}
+
+static int opus_read(void *d, unsigned char *out, int n)
+{
+    return (int)stream_read(((decoder *)d)->net, out, (size_t)n);
+}
+
+static ssize_t vorbis_read(void *cookie, char *out, size_t n)
+{
+    decoder *d = cookie;
+    n = net_read(d, out, n);
+    d->net_at += (int64_t)n;
+    return (ssize_t)n;
+}
+
+/* stb_vorbis asks for the position and skips forward, but never goes back. */
+static int vorbis_seek(void *cookie, off64_t *offset, int whence)
+{
+    decoder *d = cookie;
+    int64_t to = whence == SEEK_CUR ? d->net_at + *offset : *offset;
+    if (whence == SEEK_END || !net_skip(d, to - d->net_at)) return -1;
+    d->net_at = *offset = to;
+    return 0;
+}
+
+static void set_title(decoder *d, const char *artist, const char *title)
+{
+    bool both = artist && title && *artist && *title;
+    snprintf(d->title, sizeof d->title, "%s%s%s", artist ? artist : "", both ? " - " : "", title ? title : "");
+    for (char *c = d->title; *c; c++)
+        if ((unsigned char)*c < ' ' || *c == 0x7f) *c = ' ';
+}
+
+/* Finds "KEY=value" in one comment. */
+static void take_comment(const char *c, const char **artist, const char **title)
+{
+    if (!strncasecmp(c, "artist=", 7) && !*artist) *artist = c + 7;
+    if (!strncasecmp(c, "title=", 6) && !*title) *title = c + 6;
+}
+
+static void flac_meta(void *user, drflac_metadata *m)
+{
+    if (m->type != DRFLAC_METADATA_BLOCK_TYPE_VORBIS_COMMENT) return;
+    drflac_vorbis_comment_iterator it;
+    drflac_init_vorbis_comment_iterator(&it, m->data.vorbis_comment.commentCount, m->data.vorbis_comment.pComments);
+    char *artist = NULL, *title = NULL;
+    drflac_uint32 n;
+    for (const char *c; (c = drflac_next_vorbis_comment(&it, &n));) {
+        if (n > 7 && !strncasecmp(c, "artist=", 7) && !artist) artist = xstrndup(c + 7, n - 7);
+        if (n > 6 && !strncasecmp(c, "title=", 6) && !title) title = xstrndup(c + 6, n - 6);
+    }
+    set_title(user, artist, title);
+    free(artist);
+    free(title);
+}
+
+static void opus_title(decoder *d)
+{
+    const OpusTags *t = op_tags(d->u.opus, -1);
+    if (t) set_title(d, opus_tags_query(t, "ARTIST", 0), opus_tags_query(t, "TITLE", 0));
+}
+
+/* Opens the song that begins at the current position. */
+static bool open_song(decoder *d, audio_format format, audio_info *in)
+{
+    d->title[0] = 0;
+    if (format == FMT_FLAC) {
+        d->u.flac = drflac_open_with_metadata(flac_read, flac_skip, NULL, flac_meta, d, NULL);
+        if (!d->u.flac) return false;
+        in->rate = d->u.flac->sampleRate;
+        in->channels = d->u.flac->channels;
+        return true;
+    }
+    const cookie_io_functions_t io = {.read = vorbis_read, .seek = vorbis_seek};
+    d->net_at = 0;
+    FILE *f = fopencookie(d, "rb", io);
+    if (!f) return false;
+    setvbuf(f, NULL, _IONBF, 0); /* or stdio would read ahead and seek back */
+    int e = 0;
+    d->u.vorbis = stb_vorbis_open_file_section(f, 1, &e, NULL, 0xffffffffu);
+    if (!d->u.vorbis) return false; /* it has closed the file */
+    stb_vorbis_set_endless(d->u.vorbis);
+    stb_vorbis_info vi = stb_vorbis_get_info(d->u.vorbis);
+    in->rate = vi.sample_rate;
+    in->channels = (uint32_t)vi.channels;
+    stb_vorbis_comment c = stb_vorbis_get_comment(d->u.vorbis);
+    const char *artist = NULL, *title = NULL;
+    for (int i = 0; i < c.comment_list_length; i++) take_comment(c.comment_list[i], &artist, &title);
+    set_title(d, artist, title);
+    return true;
+}
+
+/* Goes on with the next song of an Ogg stream. */
+static bool next_song(decoder *d)
+{
+    if (!d->ogg.next) return false;
+    d->ogg.next = d->ogg.audio = false;
+    audio_format format = d->info.format;
+    if (format == FMT_FLAC) drflac_close(d->u.flac);
+    else stb_vorbis_close(d->u.vorbis);
+    audio_info in = d->info;
+    if (open_song(d, format, &in) && in.rate == d->info.rate && in.channels == d->info.channels) return true;
+    /* Another sample rate: end here, so that the caller connects again. */
+    if (format == FMT_FLAC && d->u.flac) drflac_close(d->u.flac);
+    if (format == FMT_VORBIS && d->u.vorbis) stb_vorbis_close(d->u.vorbis);
+    d->info.format = FMT_NONE;
+    return false;
+}
+
+static audio_format sniff_stream(stream *s, const char **err)
+{
+    uint8_t h[300] = {0};
+    size_t n = stream_peek(s, h, sizeof h);
+    const char *type = stream_type(s);
+    *err = "this station sends an unsupported format";
+    if (n < 4) {
+        *err = "the station sends no data";
+    } else if (!memcmp(h, "OggS", 4)) {
+        const uint8_t *p = h + 27 + h[26];
+        if (p + 8 > h + n) return FMT_NONE;
+        if (!memcmp(p, "OpusHead", 8)) return FMT_OPUS;
+        if (!memcmp(p, "\x01vorbis", 7)) return FMT_VORBIS;
+        if (!memcmp(p, "\x7f" "FLAC", 5)) return FMT_FLAC;
+    } else if (!memcmp(h, "fLaC", 4)) {
+        return FMT_FLAC;
+    } else if (strstr(type, "aac") || !strcmp(type, "audio/mp4") || (h[0] == 0xff && (h[1] & 0xf6) == 0xf0)) {
+        *err = "AAC stations are not supported";
+    } else if (!memcmp(h, "ID3", 3) || (h[0] == 0xff && (h[1] & 0xe0) == 0xe0) || !strcmp(type, "audio/mpeg") ||
+               !strcmp(type, "audio/mp3") || !strcmp(type, "audio/x-mpeg")) {
+        return FMT_MP3; /* stations may begin in the middle of a frame */
+    }
+    return FMT_NONE;
+}
+
+static decoder *open_stream(const char *url, int cancel_fd, const char **err)
+{
+    stream *s = stream_open(url, cancel_fd, err);
+    if (!s) return NULL;
+    audio_info in = {.format = sniff_stream(s, err)};
+    if (in.format == FMT_NONE) {
+        stream_close(s);
+        return NULL;
+    }
+    decoder *d = xcalloc(1, sizeof *d);
+    bool ok = false;
+    d->net = s;
+    *err = "damaged data";
+    if (in.format == FMT_MP3) {
+        ok = drmp3_init(&d->u.mp3, mp3_read, NULL, NULL, NULL, d, NULL);
+        in.rate = d->u.mp3.sampleRate;
+        in.channels = d->u.mp3.channels;
+    } else if (in.format == FMT_OPUS) {
+        static const OpusFileCallbacks io = {opus_read, NULL, NULL, NULL};
+        int e = 0;
+        d->u.opus = op_open_callbacks(d, &io, NULL, 0, &e);
+        ok = d->u.opus != NULL;
+        in.rate = 48000;
+        in.channels = ok ? (uint32_t)op_channel_count(d->u.opus, -1) : 0;
+        if (ok) opus_title(d);
+    } else {
+        uint8_t h[4];
+        /* Any number above zero makes net_read look for pages. */
+        if (stream_peek(s, h, 4) == 4 && !memcmp(h, "OggS", 4)) d->ogg.at = d->ogg.n = 1;
+        ok = open_song(d, in.format, &in);
+    }
+    in.kbps = stream_kbps(s);
+    d->info = in;
+    if (ok && in.rate >= 4000 && in.rate <= 768000 && in.channels && in.channels <= MAX_CHANNELS) {
+        if (in.channels > 2 && in.format != FMT_OPUS) d->mix = xmalloc(sizeof(float) * MIX_FRAMES * in.channels);
+        return d;
+    }
+    if (!ok) d->info.format = FMT_NONE; /* nothing to close */
+    decoder_close(d);
+    return NULL;
+}
+
+bool decoder_live(const decoder *d) { return d->net && stream_live(d->net); }
+const char *decoder_station(const decoder *d) { return d->net ? stream_name(d->net) : ""; }
+
+const char *decoder_title(const decoder *d)
+{
+    return d->net && d->info.format == FMT_MP3 ? stream_title(d->net) : d->title[0] || !d->net ? d->title : stream_title(d->net);
+}
+
+/* --------------------------------------------------------------- files --- */
+
+decoder *decoder_open(const char *path, int cancel_fd, const char **err)
+{
+    if (path_is_url(path)) return open_stream(path, cancel_fd, err);
     audio_info in = {.format = format_sniff(path)};
     *err = "unsupported or damaged file";
     if (in.format == FMT_NONE) {
@@ -194,6 +465,7 @@ void decoder_close(decoder *d)
     case FMT_VORBIS: stb_vorbis_close(d->u.vorbis); break;
     case FMT_NONE: break;
     }
+    stream_close(d->net);
     free(d->seek_points);
     free(d->mix);
     free(d);
@@ -277,16 +549,22 @@ static size_t read_downmixed(decoder *d, float *out, size_t frames)
 
 size_t decoder_read(decoder *d, float *out, size_t frames)
 {
+    if (d->info.format == FMT_NONE) return 0;
     if (d->info.format == FMT_OPUS) {
         for (int holes = 0; holes < 64; holes++) {
             int n = op_read_float_stereo(d->u.opus, out, (int)MIN(frames * 2, (size_t)1 << 20));
+            if (d->net && n > 0 && op_current_link(d->u.opus) != d->link) {
+                d->link = op_current_link(d->u.opus);
+                opus_title(d);
+            }
             if (n >= 0) return (size_t)n;
             if (n != OP_HOLE) return 0; /* a hole only means lost data; go on */
         }
         return 0;
     }
-    if (d->mix) return read_downmixed(d, out, frames);
-    size_t n = read_native(d, out, frames);
+    size_t n = d->mix ? read_downmixed(d, out, frames) : read_native(d, out, frames);
+    if (!n && d->net && next_song(d)) return decoder_read(d, out, frames);
+    if (d->mix) return n;
     if (d->info.channels == 1) /* expand in place, back to front */
         for (size_t i = n; i-- > 0;) out[i * 2] = out[i * 2 + 1] = out[i];
     return n;
@@ -294,6 +572,7 @@ size_t decoder_read(decoder *d, float *out, size_t frames)
 
 bool decoder_seek(decoder *d, uint64_t frame)
 {
+    if (d->net) return false;
     if (d->info.frames && frame >= d->info.frames) frame = d->info.frames - 1;
     switch (d->info.format) {
     case FMT_MP3:

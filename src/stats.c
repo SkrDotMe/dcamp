@@ -6,11 +6,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAGIC "# dcamp history 1: plays, last played, favourite since, file\n"
+#define MAGIC "# dcamp history 1: plays, last played, favourite since, file (or address and name)\n"
 #define MAX_BYTES ((size_t)256 << 20)
 
 typedef struct {
-    char *path;
+    char *path, *name; /* the name is only set for stations */
     int plays;
     int64_t last, liked; /* Unix time, 0 for never */
 } item;
@@ -60,7 +60,8 @@ static item *obtain(const char *path)
 static void put(buf *b, const item *it)
 {
     if (strpbrk(it->path, "\r\n")) return; /* cannot be written as a line */
-    buf_printf(b, "%d\t%lld\t%lld\t%s\n", it->plays, (long long)it->last, (long long)it->liked, it->path);
+    buf_printf(b, "%d\t%lld\t%lld\t%s%s%s\n", it->plays, (long long)it->last, (long long)it->liked, it->path,
+               it->name ? "\t" : "", it->name ? it->name : "");
 }
 
 static void rewrite(void)
@@ -106,9 +107,16 @@ void stats_init(const char *file)
         long long last = strtoll(p + 1, &p, 10);
         if (*p != '\t') continue;
         long long liked = strtoll(p + 1, &p, 10);
-        if (*p != '\t' || p[1] != '/') continue;
+        bool net = *p == '\t' && path_is_url(p + 1);
+        if (*p != '\t' || (p[1] != '/' && !net)) continue;
+        char *name = net ? strchr(p + 1, '\t') : NULL;
+        if (name) *name++ = 0;
         lines++;
         item *it = obtain(p + 1); /* later lines replace earlier ones */
+        if (name) {
+            free(it->name);
+            it->name = xstrdup(name);
+        }
         it->plays = (int)CLAMP(plays, 0L, 1000000000L);
         it->last = last;
         it->liked = liked;
@@ -119,7 +127,10 @@ void stats_init(const char *file)
 
 void stats_free(void)
 {
-    for (size_t i = 0; i < S.n; i++) free(S.v[i].path);
+    for (size_t i = 0; i < S.n; i++) {
+        free(S.v[i].path);
+        free(S.v[i].name);
+    }
     free(S.v);
     free(S.slot);
     free(S.file);
@@ -142,6 +153,18 @@ void stats_like(const char *path, bool on)
     item *it = obtain(path);
     it->liked = on ? (int64_t)time(NULL) : 0;
     append(it);
+}
+
+void stats_name(const char *url, const char *name)
+{
+    if (!path_is_url(url) || !name || !*name) return;
+    item *it = obtain(url);
+    if (it->name && !strcmp(it->name, name)) return;
+    free(it->name);
+    it->name = xstrdup(name);
+    for (char *c = it->name; *c; c++)
+        if ((unsigned char)*c < ' ') *c = ' ';
+    if (it->plays || it->liked) append(it);
 }
 
 bool stats_liked(const char *path)
@@ -181,8 +204,9 @@ static void collect(tracklist *out, bool liked, int max)
         if (liked ? S.v[i].liked != 0 : S.v[i].plays > 0) v[n++] = &S.v[i];
     if (n) qsort(v, n, sizeof *v, liked ? by_liked : by_plays);
     for (size_t i = 0; i < n && out->n < max; i++) {
-        if (!path_is_file(v[i]->path)) continue;
+        if (!path_is_url(v[i]->path) && !path_is_file(v[i]->path)) continue;
         track *t = track_new(v[i]->path);
+        if (v[i]->name) t->title = xstrdup(v[i]->name);
         tl_append(out, t);
         track_unref(t);
     }

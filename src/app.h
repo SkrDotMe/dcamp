@@ -194,6 +194,7 @@ tracklist *app_tracks(void); /* list in the focused panel, or NULL */
 /* ------------------------------------------------------------ playback --- */
 /* rekey: the user picked the track, so it restarts the shuffle history. */
 void app_play(track *t, double start, bool rekey);
+bool app_on_air(void); /* the current track is a radio station */
 void app_toggle_pause(void);
 void app_set_playing(bool on); /* starts, resumes or pauses */
 void app_stop(void);
@@ -215,7 +216,7 @@ int app_sleep_minutes(void);     /* left, rounded up; 0 if there is no timer */
 /* ------------------------------------------------- files and playlists --- */
 void app_open_dir(const char *path, const char *select);
 void app_reload_lists(const char *select);
-void app_open_path(const char *path); /* directory, playlist or audio file */
+void app_open_path(const char *path); /* directory, playlist, audio file or station */
 /* Where collected files go. Values from ADD_TO_LIST on name a playlist. */
 enum { ADD_APPEND, ADD_PLAY, ADD_NEXT, ADD_TO_LIST };
 void app_add_paths(strlist paths, int how); /* takes ownership */

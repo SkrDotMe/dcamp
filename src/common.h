@@ -69,6 +69,7 @@ const char *path_ext(const char *path); /* without the dot, "" if none */
 char *path_normalize(const char *path, const char *base);
 bool path_is_dir(const char *path);
 bool path_is_file(const char *path);
+bool path_is_url(const char *path); /* http or https */
 bool mkdir_p(const char *path);
 char *read_file(const char *path, size_t max, size_t *len);
 /* Replaces a file atomically. Returns false and leaves the old one on error. */

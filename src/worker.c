@@ -181,7 +181,7 @@ int worker_event_fd(void) { return W.event_fd; }
 
 void worker_scan(track *t)
 {
-    if (t->scanned) return;
+    if (t->scanned || path_is_url(t->path)) return;
     t->scanned = true; /* requested; avoids duplicate jobs */
     job *j = xcalloc(1, sizeof *j);
     j->t = track_ref(t);

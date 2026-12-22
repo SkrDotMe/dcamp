@@ -15,6 +15,8 @@ void stats_free(void);
 
 void stats_add_play(const char *path);
 void stats_like(const char *path, bool on);
+/* Remembers what a radio station is called. Files have tags for that. */
+void stats_name(const char *url, const char *name);
 bool stats_liked(const char *path);
 int stats_plays(const char *path);
 

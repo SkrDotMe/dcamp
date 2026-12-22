@@ -19,9 +19,10 @@
 
 static void usage(FILE *f)
 {
-    fputs("Usage: " APP_NAME " [options] [file, folder or playlist ...]\n"
+    fputs("Usage: " APP_NAME " [options] [file, folder, playlist or radio address ...]\n"
           "\n"
-          "A music player for the terminal. Plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF.\n"
+          "A music player for the terminal. Plays MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF\n"
+          "as well as internet radio.\n"
           "Arguments are added to the queue and played.\n"
           "\n"
           "  -t, --theme NAME        colour theme for this and later sessions\n"
@@ -44,7 +45,7 @@ static void usage(FILE *f)
           "      --seek [+|-]TIME    go to a time or jump, such as 1:30, +10 or -5\n"
           "      --volume [+|-]N     set or change the volume in percent\n"
           "      --sleep MINUTES     fade out and pause then; also \"track\" or \"off\"\n"
-          "      --add FILE ...      add files, folders or playlists to its queue\n"
+          "      --add FILE ...      add files, folders, playlists or stations to its queue\n"
           "      --status            print what is playing, one key=value per line\n"
           "\n"
           "Press ? inside the program for all keys.\n",
@@ -58,6 +59,13 @@ static void print_loudness(const char *of, float gain, float peak)
     puts("");
 }
 
+static char *argument_path(const char *arg)
+{
+    return path_is_url(arg) ? xstrdup(arg) : path_normalize(arg, NULL);
+}
+
+#define PROBE_SECONDS 5 /* of a station, which has no end */
+
 static int probe(char **files, int n)
 {
     int failed = 0;
@@ -65,8 +73,10 @@ static int probe(char **files, int n)
     for (int i = 0; i < n; i++) {
         const char *err;
         tags t;
-        tags_read(files[i], &t);
-        decoder *d = decoder_open(files[i], &err);
+        bool net = path_is_url(files[i]);
+        if (net) t = (tags){0};
+        else tags_read(files[i], &t);
+        decoder *d = decoder_open(files[i], -1, &err);
         if (!d) {
             printf("%s: %s\n", files[i], err);
             failed = 1;
@@ -75,19 +85,24 @@ static int probe(char **files, int n)
         }
         const audio_info *in = decoder_info(d);
         uint64_t start = now_ns(), frames = 0;
-        for (size_t got; (got = decoder_read(d, pcm, LEN(pcm) / 2));) frames += got;
+        for (size_t got; (got = decoder_read(d, pcm, LEN(pcm) / 2));) {
+            frames += got;
+            if (net && frames >= (uint64_t)in->rate * PROBE_SECONDS) break;
+        }
         double spent = (double)(now_ns() - start) * 1e-9, len = (double)frames / in->rate;
         char time[32];
         format_time(time, sizeof time, len);
         printf("%s\n  format    %s, %u Hz, %u channel%s, %u kb/s\n  length    %s (%llu frames)\n", files[i],
                format_name(in->format), in->rate, in->channels, in->channels == 1 ? "" : "s", in->kbps, time,
                (unsigned long long)frames);
+        if (*decoder_station(d)) printf("  station   %s\n", decoder_station(d));
+        if (*decoder_title(d)) printf("  song      %s\n", decoder_title(d));
         if (t.title) printf("  title     %s\n", t.title);
         if (t.artist) printf("  artist    %s\n", t.artist);
         if (t.album) printf("  album     %s\n", t.album);
         if (t.loud.has_track) print_loudness("track", t.loud.track_gain, t.loud.track_peak);
         if (t.loud.has_album) print_loudness("album", t.loud.album_gain, t.loud.album_peak);
-        printf("  decoding  %.0f x real time\n", spent > 0 ? len / spent : 0.0);
+        if (!net) printf("  decoding  %.0f x real time\n", spent > 0 ? len / spent : 0.0);
         decoder_close(d);
         tags_free(&t);
     }
@@ -211,6 +226,7 @@ int main(int argc, char **argv)
         {0, 0, 0, 0},
     };
     setlocale(LC_CTYPE, "");
+    signal(SIGPIPE, SIG_IGN);
     const char *theme_name = NULL, *vis = NULL, *library = NULL;
     int fps = 0, gain = -1, eq = -1, crossfade = -1; /* eq: the number of presets means off */
     bool null_output = false, add = false;
@@ -294,7 +310,7 @@ int main(int argc, char **argv)
             return 2;
         }
         for (int i = optind; i < argc; i++) {
-            char *path = path_normalize(argv[i], NULL);
+            char *path = argument_path(argv[i]);
             strlist_push(&commands, xasprintf("add %s", path));
             free(path);
         }
@@ -327,7 +343,6 @@ int main(int argc, char **argv)
     sigaddset(&set, SIGINT);
     sigaddset(&set, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
-    signal(SIGPIPE, SIG_IGN);
     int sig_fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
 
     remote_init(); /* changes the umask for a moment, so before any thread */
@@ -357,7 +372,7 @@ int main(int argc, char **argv)
     mpris_init();
     if (optind < argc) {
         strlist l = {0};
-        for (int i = optind; i < argc; i++) strlist_push(&l, path_normalize(argv[i], NULL));
+        for (int i = optind; i < argc; i++) strlist_push(&l, argument_path(argv[i]));
         A.focus = FOCUS_QUEUE;
         app_add_paths(l, ADD_PLAY);
     }

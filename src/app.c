@@ -99,7 +99,8 @@ void view_show(view *v, int index)
 static bool match_track(const track *t, const char *f)
 {
     return (t->title && str_contains_fold(t->title, f)) || (t->artist && str_contains_fold(t->artist, f)) ||
-           (t->album && str_contains_fold(t->album, f)) || str_contains_fold(path_base(t->path), f);
+           (t->album && str_contains_fold(t->album, f)) ||
+           str_contains_fold(path_is_url(t->path) ? t->path : path_base(t->path), f);
 }
 
 static bool match_file(int i, const char *f)
@@ -136,6 +137,8 @@ tracklist *app_tracks(void)
 }
 
 /* ------------------------------------------------------------ playback --- */
+
+bool app_on_air(void) { return A.current && path_is_url(A.current->path); }
 
 static void set_current(track *t)
 {
@@ -208,6 +211,7 @@ static void sync_next(void)
 void app_play(track *t, double start, bool rekey)
 {
     bool follow = view_index(&A.queue_view) == tl_index(&A.queue, A.current);
+    if (path_is_url(t->path)) start = 0;
     t->bad = false;
     set_current(t);
     mark_played(t, rekey);
@@ -268,7 +272,7 @@ void app_next(void)
 
 void app_prev(void)
 {
-    if (A.st.state != PLAYER_STOPPED && A.st.position > 3) {
+    if (A.st.state != PLAYER_STOPPED && A.st.position > 3 && !app_on_air()) {
         app_seek_to(0);
         return;
     }
@@ -296,6 +300,10 @@ void app_prev(void)
 void app_seek_to(double s)
 {
     if (A.st.state == PLAYER_STOPPED) return;
+    if (app_on_air()) {
+        toast("There is nothing to skip on the radio");
+        return;
+    }
     if (A.st.duration > 0) s = MIN(s, A.st.duration - 0.2);
     player_seek(MAX(s, 0));
     A.jumps++;
@@ -380,6 +388,10 @@ static void set_sleep_gain(float g)
 
 void app_set_sleep(int minutes)
 {
+    if (minutes == SLEEP_AFTER_TRACK && app_on_air()) {
+        toast("A radio station never ends, choose a time instead");
+        return;
+    }
     A.sleep_track = minutes == SLEEP_AFTER_TRACK;
     A.sleep_at = minutes > 0 ? now_ns() + (uint64_t)minutes * 60000000000u : 0;
     set_sleep_gain(1);
@@ -480,7 +492,7 @@ static void add_files(strlist *files, int how)
 {
     tracklist t = {0};
     for (size_t i = 0; i < files->n; i++) {
-        if (playlist_is_name(files->v[i])) {
+        if (playlist_is_name(files->v[i]) && !path_is_url(files->v[i])) {
             playlist_load(&t, files->v[i]);
             continue;
         }
@@ -602,6 +614,24 @@ void app_open_dir(const char *path, const char *select)
 
 void app_open_path(const char *path)
 {
+    path += strspn(path, " ");
+    if (strstr(path, "://")) {
+        char *url = xstrndup(path, strcspn(path, " "));
+        int i = 0;
+        while (i < A.queue.n && strcmp(A.queue.v[i]->path, url)) i++;
+        if (!path_is_url(url)) {
+            toast_error("Only http and https addresses are supported");
+        } else if (i < A.queue.n) {
+            app_play(A.queue.v[i], 0, true);
+            view_show(&A.queue_view, i);
+        } else {
+            strlist l = {0};
+            strlist_push(&l, xstrdup(url));
+            app_add_paths(l, ADD_PLAY);
+        }
+        free(url);
+        return;
+    }
     char *full = path_normalize(path, A.dir);
     if (path_is_dir(full)) {
         app_open_dir(full, NULL);
@@ -725,6 +755,7 @@ void app_append_to_playlist(const char *path, const tracklist *src)
         for (int i = 0, n = src->n; i < n; i++) { /* src may be the open list */
             track *t = track_new(src->v[i]->path);
             t->duration = src->v[i]->duration;
+            if (path_is_url(t->path) && src->v[i]->title) t->title = xstrdup(src->v[i]->title);
             tl_append(&A.edit, t);
             track_unref(t);
         }
@@ -905,7 +936,10 @@ void app_play_auto(auto_list a, int from)
 
 static void like_all(const tracklist *l, bool on)
 {
-    for (int i = 0; i < l->n; i++) stats_like(l->v[i]->path, on);
+    for (int i = 0; i < l->n; i++) {
+        if (on) stats_name(l->v[i]->path, l->v[i]->title);
+        stats_like(l->v[i]->path, on);
+    }
     if (A.edit_auto == AUTO_FAVOURITES) A.auto_stale = true;
     char label[200];
     if (l->n == 1) track_label(l->v[0], label, sizeof label);
@@ -968,7 +1002,8 @@ static void poll_lyrics(void)
         A.lyrics_id = id;
         A.lyrics_ready = false;
         replace_lyrics(NULL);
-        if (id) worker_find_lyrics(A.current);
+        if (app_on_air()) A.lyrics_ready = true; /* there are none */
+        else if (id) worker_find_lyrics(A.current);
     }
     if (!A.lyrics.synced) return;
     int line = lyrics_at(&A.lyrics, A.st.state == PLAYER_STOPPED ? A.resume_at : A.st.position);
@@ -1044,20 +1079,35 @@ static void count_play(player_state before)
     A.counted = true;
     track *t = find_track(A.st.id);
     if (!t) return;
+    stats_name(t->path, t->title);
     stats_add_play(t->path);
     if (A.edit_auto == AUTO_MOST_PLAYED) A.auto_stale = true;
+}
+
+/* Keeps the name that a station gives itself, unless a playlist has given it
+ * another one. */
+static void name_station(void)
+{
+    track *t = A.st.station[0] ? find_track(A.st.id) : NULL;
+    if (!t || t->title) return;
+    t->title = xstrdup(A.st.station);
+    stats_name(t->path, t->title);
+    A.tags_version++;
+    A.dirty = true;
 }
 
 static void poll_player(void)
 {
     uint32_t id;
-    char msg[200];
+    char msg[500];
     bool device_error = false;
     while (player_take_error(&id, msg, sizeof msg)) {
         track *t = id ? find_track(id) : NULL;
         if (t) {
             t->bad = true;
-            toast_error("Cannot play %s: %s", path_base(t->path), msg);
+            char label[200];
+            track_label(t, label, sizeof label);
+            toast_error("Cannot play %s: %s", path_is_url(t->path) ? label : path_base(t->path), msg);
             sync_next();
         } else if (!id) {
             device_error = true;
@@ -1065,9 +1115,17 @@ static void poll_player(void)
         }
     }
     player_state before = A.st.state;
+    bool waiting = A.st.waiting;
+    char song[sizeof A.st.title];
+    memcpy(song, A.st.title, sizeof song);
     player_get_status(&A.st);
-    if (A.st.state != before) A.dirty = true;
+    if (A.st.state != before || A.st.waiting != waiting) A.dirty = true;
+    if (strcmp(song, A.st.title)) {
+        A.tags_version++;
+        A.dirty = true;
+    }
     count_play(before);
+    name_station();
 
     if (A.st.id && !A.st.busy && A.st.serial != A.serial) {
         /* The audible track changed. */
@@ -1261,7 +1319,7 @@ void app_save_state(void)
     int at = tl_index(&A.queue, A.current);
     if (at >= 0)
         buf_printf(&b, "track=%d\nposition=%d\n", at,
-                   (int)(A.st.state == PLAYER_STOPPED ? A.resume_at : A.st.position));
+                   (int)(app_on_air() ? 0 : A.st.state == PLAYER_STOPPED ? A.resume_at : A.st.position));
     char *path = state_path("state");
     write_file(path, b.p, b.n);
     free(path);
