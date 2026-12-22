@@ -4,7 +4,7 @@ A fast music player for the Linux terminal, written in plain C11. It draws its
 own interface with ANSI escape codes and compiles every audio library from
 source, so there is nothing to install besides the program itself.
 
-![Main view: folders, play queue and spectrum, Midnight theme](docs/screenshots/main.png)
+![Main view: folders, play queue and spectrum, midnight theme](docs/screenshots/main.png)
 
 - **Formats:** MP3, Opus, Ogg Vorbis, FLAC, WAV and AIFF
 - **Internet radio** over http and https, with the name of the song that is playing and
@@ -36,10 +36,10 @@ source, so there is nothing to install besides the program itself.
 
 | | |
 |---|---|
-| ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "Nord" theme |
-| ![Station search](docs/screenshots/stations.png) Searching for radio stations in Finland, "Tokyo Night" theme | ![Internet radio](docs/screenshots/radio.png) Radio stations in the queue, with the current song in the bottom line, "Catppuccin Mocha" theme |
-| ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
-| ![Fire](docs/screenshots/fire.png) Full-screen fire, "Ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "Synthwave" theme |
+| ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "nord" theme |
+| ![Station search](docs/screenshots/stations.png) Searching for radio stations in Finland, "tokyo-night" theme | ![Internet radio](docs/screenshots/radio.png) Radio stations in the queue, with the current song in the bottom line, "catppuccin" theme |
+| ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "paper" with the VU meter |
+| ![Fire](docs/screenshots/fire.png) Full-screen fire, "ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "candy" theme |
 
 Captured in Windows Terminal running Ubuntu. The artists, tracks, lyrics and
 radio stations are made up.
