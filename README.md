@@ -39,7 +39,8 @@ source, so there is nothing to install besides the program itself.
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "Paper" with the VU meter |
 | ![Fire](docs/screenshots/fire.png) Full-screen fire, "Ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "Synthwave" theme |
 
-Captured in Windows Terminal running Ubuntu. The artists, tracks and lyrics are made up.
+Captured in Windows Terminal running Ubuntu. The artists, tracks, lyrics and
+radio stations are made up.
 
 ## Build and install
 
@@ -117,6 +118,8 @@ Press `o` and paste the address of a station, or give it on the command line. Bo
 the address of the stream itself and that of an `.m3u` or `.pls` file on a web server
 work. The station joins the queue under the name that it gives itself, and the bottom
 line shows the current song if the station announces it.
+
+![Radio stations in the queue, with the current song in the bottom line](docs/screenshots/radio.png)
 
 Stations can be kept like tracks: `*` adds one to the favourites and `P` to a playlist,
 for example one called "Radio". Playlists with stations from other programs work too.
