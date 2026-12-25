@@ -33,16 +33,18 @@ source, so there is nothing to install besides the program itself.
 
 ## Screenshots
 
-![Animation: spectrum, mirrored spectrum, stereo field, spectrogram and fire, each in another theme](docs/screenshots/visualizers.webp)
+![Animation: spectrum, landscape, circle, fireworks, rain and fire, each in another theme](docs/screenshots/visualizers.webp)
 
 | | |
 |---|---|
 | ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "nord" theme |
 | ![Station search](docs/screenshots/stations.png) Searching for radio stations in Finland, "tokyo-night" theme | ![Internet radio](docs/screenshots/radio.png) Radio stations in the queue, with the current song in the bottom line, "catppuccin" theme |
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "paper" with the VU meter |
+| ![Landscape](docs/screenshots/landscape.png) The spectrum as a landscape, "aurora" theme | ![Fireworks](docs/screenshots/fireworks.png) Fireworks on every beat, "neon" theme |
+| ![Rain](docs/screenshots/rain.png) Rain, one column for every frequency, "forest" theme | ![Notes](docs/screenshots/notes.png) The notes that are heard, "gruvbox" theme |
 | ![Fire](docs/screenshots/fire.png) Full-screen fire, "ember" theme | ![Spectrogram](docs/screenshots/spectrogram.png) Full-screen spectrogram, "candy" theme |
 
-Captured in Windows Terminal running Ubuntu. The artists, tracks, lyrics and
+Drawn from the real output of the program. The artists, tracks, lyrics and
 radio stations are made up.
 
 ## Build and install
