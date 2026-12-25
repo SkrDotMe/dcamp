@@ -23,8 +23,9 @@ source, so there is nothing to install besides the program itself.
 - **Even loudness** from ReplayGain and R128 tags, by album or by track
 - **Media keys and desktop controls** through MPRIS, and control from scripts
   with commands such as `dcamp --next`
-- **Seven visualizers:** spectrum, mirrored stereo spectrum, wave, spectrogram,
-  stereo field, VU meter and fire
+- **Fourteen visualizers:** spectrum, mirrored stereo spectrum, circle, wave, loudness
+  history, spectrogram, landscape, notes, stereo field, VU meter, fire, fireworks,
+  stars and rain
 - **27 colour themes** with live preview, plus your own
 - **Keyboard and mouse**, Unicode file names, terminals from 24x8 upwards
 - **Light:** about 1-2 % of one CPU core with a visualizer running, none while

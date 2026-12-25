@@ -19,7 +19,13 @@
 #define FALL_PER_S 1.9f  /* how fast bars drop */
 #define PEAK_HOLD_S 0.45f
 
-static const char *const names[VIS_COUNT] = {"Spectrum", "Mirror", "Wave", "Spectrogram", "Stereo field", "VU meter", "Fire"};
+static const char *const names[VIS_COUNT] = {
+    [VIS_BARS] = "Spectrum",       [VIS_MIRROR] = "Mirror",       [VIS_CIRCLE] = "Circle",
+    [VIS_WAVE] = "Wave",           [VIS_LOUDNESS] = "Loudness",   [VIS_SPECTROGRAM] = "Spectrogram",
+    [VIS_LANDSCAPE] = "Landscape", [VIS_NOTES] = "Notes",         [VIS_VECTOR] = "Stereo field",
+    [VIS_VU] = "VU meter",         [VIS_FIRE] = "Fire",           [VIS_FIREWORKS] = "Fireworks",
+    [VIS_STARS] = "Stars",         [VIS_RAIN] = "Rain",
+};
 
 const char *vis_name(vis_mode m) { return names[m]; }
 
@@ -38,6 +44,16 @@ typedef struct {
 } band;
 
 static style on_bg(color fg) { return (style){fg, TH.bg, 0}; }
+
+/* Fades c into the background. Colours of the terminal do not blend: there,
+ * faint things get the colour of the panel frames. */
+static color faded(color c, float t)
+{
+    if ((c | TH.bg) & 0xff000000u) return t < 0.4f ? TH.border : c;
+    return color_mix(TH.bg, c, t);
+}
+
+static float random_unit(void) { return (float)(rng_next() >> 8) / 16777216.0f; }
 
 /* Reusable scratch memory for the pixel based modes. */
 static void *scratch(void **p, size_t *cap, size_t n)
@@ -78,6 +94,37 @@ static float band_level(const float *p, int b, int n)
     }
     float db = 10.0f * log10f(v + 1e-12f) + TILT_DB * log2f(sqrtf(f0 * f1) / 1000.0f);
     return CLAMP((db - FLOOR_DB) / RANGE_DB, 0.0f, 1.0f);
+}
+
+static float band_loudest(int b, int n) { return MAX(band_level(power[0], b, n), band_level(power[1], b, n)); }
+
+/* Follows the sound for the modes that move with the beat. */
+typedef struct {
+    float slow[24], usual, wait;
+    float level, bass; /* 0 to 1 */
+} pulse;
+
+/* Returns the strength of a beat that starts now, 0 to 1, or 0. A beat is a
+ * sudden rise in many bands at once, compared to what is usual in the track. */
+static float pulse_step(pulse *p, float dt)
+{
+    const int n = (int)LEN(p->slow);
+    float rise = 0, sum = 0, bass = 0;
+    for (int b = 0; b < n; b++) {
+        float v = band_loudest(b, n);
+        rise += MAX(v - p->slow[b], 0.0f) / (float)n;
+        sum += v / (float)n;
+        if (b < 4) bass += v / 4;
+        p->slow[b] += (v - p->slow[b]) * (1.0f - expf(-dt * 9.0f));
+    }
+    p->level += (sum - p->level) * (1.0f - expf(-dt * 6.0f));
+    p->bass += (bass - p->bass) * (1.0f - expf(-dt * (bass > p->bass ? 30.0f : 7.0f)));
+    float strength = rise - p->usual * 1.6f - 0.02f;
+    p->usual += (rise - p->usual) * (1.0f - expf(-dt * 1.5f));
+    p->wait -= dt;
+    if (strength <= 0 || p->wait > 0) return 0;
+    p->wait = 0.17f;
+    return MIN(strength * 8.0f, 1.0f);
 }
 
 static bool band_step(band *b, float target, float dt)
@@ -166,12 +213,101 @@ static bool draw_mirror(rect r, float dt)
     return alive;
 }
 
+/* The twelve notes of the scale, whatever the octave. */
+static bool draw_notes(rect r, float dt)
+{
+    static const char *const note[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    static band bands[12];
+    static float loudest;
+    static float sum[FFT_BINS];
+    if (r.w < 12) return false;
+    for (int i = 0; i < FFT_BINS; i++) sum[i] = power[0][i] + power[1][i];
+    float v[12], top = 0;
+    fft_notes(sum, rate, v);
+    for (int i = 0; i < 12; i++) top = MAX(top, v[i]);
+    /* The strongest note fills the height; the scale follows the music slowly. */
+    loudest += (top - loudest) * (1.0f - expf(-dt * (top > loudest ? 15.0f : 0.7f)));
+    float full = MAX(loudest, 0.004f);
+    int gap = r.w >= 47 ? 2 : r.w >= 23, width = MIN((r.w - 11 * gap) / 12, 8);
+    int x0 = r.x + (r.w - 12 * width - 11 * gap) / 2, h = r.h >= 3 ? r.h - 1 : r.h;
+    bool alive = false;
+    for (int i = 0; i < 12; i++) {
+        int x = x0 + i * (width + gap);
+        alive |= band_step(&bands[i], MIN(v[i] / full, 1.0f), dt);
+        draw_bar(x, r.y, width, h, &bands[i], true);
+        if (h == r.h) continue;
+        bool on = bands[i].level > 0.5f;
+        int len = MIN((int)strlen(note[i]), width);
+        scr_text(x + (width - len) / 2, r.y + h, len, note[i],
+                 (style){on ? TH.accent : TH.dim, TH.bg, on ? ATTR_BOLD : 0});
+    }
+    return alive;
+}
+
+/* A column of the loudness history: `inner` filled inside `outer`, 0 to 1. */
+static void draw_loud(int x, int y0, int h, float inner, float outer, bool up)
+{
+    int e1 = (int)(inner * (float)h * 8.0f + 0.5f), e2 = (int)(outer * (float)h * 8.0f + 0.5f);
+    for (int i = 0; i < h && e2 > i * 8; i++) {
+        int f1 = CLAMP(e1 - i * 8, 0, 8), f2 = CLAMP(e2 - i * 8, 0, 8), y = up ? y0 + h - 1 - i : y0 + i;
+        color c = theme_level(((float)i + 0.5f) / (float)h), back = faded(c, 0.39f);
+        int f = f1 ? f1 : f2;
+        style st = {f1 ? c : back, f1 && f2 == 8 ? back : TH.bg, up || f == 8 ? 0 : ATTR_REVERSE};
+        /* Growing downwards needs upper blocks: a reversed lower one. */
+        scr_put(x, y, 0x2580u + (uint32_t)(up || f == 8 ? f : 8 - f), st);
+    }
+}
+
+/* The last seconds as an audio editor shows them: peaks with the average level
+ * inside, the left channel above the right one. */
+static bool draw_loudness(rect r, float dt)
+{
+    typedef struct {
+        float peak[2], mean[2];
+    } column;
+    static column hist[1024];
+    static int head;
+    static float due;
+    const int size = (int)LEN(hist);
+    const float per_s = 20.0f;
+    for (due = MIN(due + dt * per_s, 4.0f); due >= 1.0f; due -= 1.0f) {
+        /* A late frame catches up with the older samples first. */
+        int len = MIN((int)((float)rate / per_s), FFT_SIZE), end = FFT_SIZE - (int)(due - 1.0f) * len;
+        column c = {0};
+        int from = MAX(end - len, 0);
+        for (int i = from; i < end; i++)
+            for (int k = 0; k < 2; k++) {
+                float v = fabsf(samples[i * 2 + k]);
+                c.peak[k] = MAX(c.peak[k], v);
+                c.mean[k] += v * v;
+            }
+        for (int k = 0; k < 2; k++) {
+            c.peak[k] = MIN(c.peak[k], 1.0f);
+            c.mean[k] = MIN(sqrtf(c.mean[k] / (float)MAX(end - from, 1)), c.peak[k]);
+        }
+        if (end > from) {
+            hist[head] = c;
+            head = (head + 1) % size;
+        }
+    }
+    int up = r.h / 2, down = r.h - up;
+    bool alive = false;
+    for (int x = 0; x < MIN(r.w, size); x++) {
+        const column *c = &hist[(head - 1 - x + size) % size];
+        alive |= c->peak[0] > 0.002f || c->peak[1] > 0.002f;
+        draw_loud(r.x + r.w - 1 - x, r.y, up, c->mean[0], c->peak[0], true);
+        draw_loud(r.x + r.w - 1 - x, r.y + up, down, c->mean[1], c->peak[1], false);
+    }
+    return alive;
+}
+
 /* -------------------------------------------------------------- braille --- */
 
-/* Every cell holds 2 x 4 dots. */
+/* Every cell holds 2 x 4 dots and one colour. */
 static struct {
     uint8_t *dots;
-    size_t cap;
+    color *tint;
+    size_t cap, tint_cap;
     int w, h;
 } canvas;
 
@@ -188,6 +324,214 @@ static void canvas_dot(int x, int y)
     static const uint8_t bit[4][2] = {{1, 8}, {2, 16}, {4, 32}, {64, 128}};
     if (x < 0 || y < 0 || x >= canvas.w * 2 || y >= canvas.h * 4) return;
     canvas.dots[(size_t)(y / 4) * (size_t)canvas.w + (size_t)(x / 2)] |= bit[y & 3][x & 1];
+}
+
+/* The first dot in a cell decides its colour. */
+static void canvas_plot(int x, int y, color c)
+{
+    if (x < 0 || y < 0 || x >= canvas.w * 2 || y >= canvas.h * 4) return;
+    size_t i = (size_t)(y / 4) * (size_t)canvas.w + (size_t)(x / 2);
+    if (!canvas.dots[i]) canvas.tint[i] = c;
+    canvas_dot(x, y);
+}
+
+/* A line between two points, which may lie outside. */
+static void canvas_line(float x0, float y0, float x1, float y1, color c)
+{
+    int n = CLAMP((int)MAX(fabsf(x1 - x0), fabsf(y1 - y0)), 0, 64) + 1;
+    for (int i = 0; i <= n; i++) {
+        float t = (float)i / (float)n;
+        canvas_plot((int)floorf(x0 + (x1 - x0) * t), (int)floorf(y0 + (y1 - y0) * t), c);
+    }
+}
+
+static void canvas_begin(rect r)
+{
+    canvas_clear(r.w, r.h);
+    scratch((void **)&canvas.tint, &canvas.tint_cap, (size_t)r.w * (size_t)r.h * sizeof *canvas.tint);
+}
+
+static void canvas_show(rect r)
+{
+    for (int y = 0; y < r.h; y++)
+        for (int x = 0; x < r.w; x++) {
+            size_t i = (size_t)y * (size_t)r.w + (size_t)x;
+            if (canvas.dots[i]) scr_put(r.x + x, r.y + y, 0x2800u + canvas.dots[i], on_bg(canvas.tint[i]));
+        }
+}
+
+/* The spectrum around a circle that swells with the bass. The channels take
+ * one side each, with the low notes at the bottom. */
+static bool draw_circle(rect r, float dt)
+{
+    static band bands[2][MAX_BANDS];
+    static pulse beat;
+    pulse_step(&beat, dt);
+    canvas_begin(r);
+    float cx = (float)r.w - 0.5f, cy = (float)r.h * 2.0f - 0.5f;
+    /* A low panel gets an ellipse, as a circle would leave most of it empty. */
+    float ry = cy, rx = MIN(cx, ry * (r.h < 16 ? 4.0f : 1.0f)), inner = 0.32f + 0.12f * beat.bass;
+    int n = CLAMP((int)(0.45f * (float)M_PI * (rx + ry) * 0.5f / 2.5f), 6, MAX_BANDS);
+    int steps = (int)(MAX(rx, ry) * 1.5f) + 1;
+    bool alive = false;
+    for (int side = 0; side < 2; side++)
+        for (int i = 0; i < n; i++) {
+            band *b = &bands[side][i];
+            alive |= band_step(b, band_level(power[side], i, n), dt);
+            float angle = ((float)i + 0.5f) / (float)n * (float)M_PI;
+            float dx = sinf(angle) * rx * (side ? 1.0f : -1.0f), dy = cosf(angle) * ry;
+            int fill = (int)(MIN(b->level * 1.25f, 1.0f) * (1.0f - inner) * (float)steps);
+            for (int k = 0; k <= fill; k++) {
+                float at = inner + (float)k / (float)steps;
+                color c = theme_level(roundf((at - inner) / (1.0f - inner) * 16.0f) / 16.0f);
+                canvas_plot((int)(cx + dx * at + 0.5f), (int)(cy + dy * at + 0.5f), c);
+            }
+        }
+    canvas_show(r);
+    return alive;
+}
+
+/* Spectra as a mountain range that moves away from the viewer. */
+static bool draw_landscape(rect r, float dt)
+{
+    enum { DEPTH = 32 };
+    static float hist[DEPTH][96];
+    static int *top; /* per dot column: nothing below it is visible any more */
+    static size_t cap;
+    static int n, head;
+    static float due;
+    int cols = r.w * 2, rows = r.h * 4, lines = CLAMP(rows / 6, 5, DEPTH), want = CLAMP(r.w / 3, 2, 96);
+    if (n != want) {
+        n = want;
+        memset(hist, 0, sizeof hist);
+    }
+    for (due = MIN(due + dt * 9.0f, 3.0f); due >= 1.0f; due -= 1.0f) {
+        head = (head + 1) % DEPTH;
+        for (int b = 0; b < n; b++) {
+            float v = band_loudest(b, n);
+            hist[head][b] = v * v;
+        }
+    }
+    scratch((void **)&top, &cap, (size_t)cols * sizeof *top);
+    for (int x = 0; x < cols; x++) top[x] = rows;
+    canvas_begin(r);
+    bool alive = false;
+    const float tilt = 1.3f, least = 1.0f / (1.0f + tilt), horizon = (float)rows * 0.3f;
+    for (int j = 0; j < lines; j++) {
+        const float *v = hist[(head - j + DEPTH) % DEPTH];
+        float z = ((float)j + due) / (float)lines, scale = 1.0f / (1.0f + tilt * z);
+        float base = horizon + ((float)rows - 1.0f - horizon) * (scale - least) / (1.0f - least);
+        float half = (float)cols * 0.5f * scale, height = (float)rows * 0.62f * scale;
+        int x0 = MAX((int)((float)cols * 0.5f - half), 0), x1 = MIN((int)((float)cols * 0.5f + half), cols - 1);
+        int before = -1;
+        for (int x = x0; x <= x1; x++) {
+            float at = CLAMP(((float)(x - x0) / (float)MAX(x1 - x0, 1)) * (float)(n - 1), 0.0f, (float)(n - 1));
+            int b = MIN((int)at, n - 2);
+            float t = at - (float)b;
+            t = t * t * (3 - 2 * t); /* round summits */
+            float level = v[b] * (1 - t) + v[b + 1] * t;
+            alive |= level > 0.004f;
+            int y = MAX((int)(base - level * height), 0);
+            if (before < 0) before = y;
+            color c = faded(theme_level(roundf(level * 16.0f) / 16.0f), 1.0f - 0.7f * roundf(z * 12.0f) / 12.0f);
+            for (int k = MIN(before, y); k <= MAX(before, y); k++)
+                if (k < top[x]) canvas_plot(x, k, c);
+            top[x] = MIN(top[x], y);
+            before = y;
+        }
+    }
+    canvas_show(r);
+    return alive;
+}
+
+/* Every beat sets off a rocket; stronger ones burst wider. */
+static bool draw_fireworks(rect r, float dt)
+{
+    typedef struct {
+        float x, y, vx, vy, age, life, hue;
+    } spark;
+    static spark sparks[2400];
+    static int count, w, h;
+    static pulse beat;
+    static float quiet;
+    if (w != r.w || h != r.h) {
+        w = r.w;
+        h = r.h;
+        count = 0;
+    }
+    const float drag = 2.4f, cols = (float)r.w * 2, rows = (float)r.h * 4;
+    float strength = pulse_step(&beat, dt);
+    /* Music without beats is not left in the dark. */
+    quiet += dt;
+    if (strength <= 0 && quiet > 1.2f && beat.level > 0.08f) strength = 0.1f;
+    if (strength > 0) {
+        quiet = 0;
+        float x = cols * (0.12f + 0.76f * random_unit()), y = rows * (0.2f + 0.4f * random_unit());
+        float hue = random_unit(), size = MIN(rows, cols) * (0.35f + 0.35f * strength);
+        int n = MIN(30 + (int)(size * (2.5f + 2.0f * strength)), (int)LEN(sparks) - count);
+        for (int i = 0; i < n; i++) {
+            /* Most sparks form the shell, the others fill it. */
+            float angle = 2.0f * (float)M_PI * random_unit(), v = size * drag * sqrtf(0.35f + 0.65f * random_unit());
+            sparks[count++] = (spark){.x = x, .y = y, .vx = cosf(angle) * v, .vy = sinf(angle) * v,
+                                      .life = 1.0f + 1.0f * random_unit(), .hue = hue + 0.25f * random_unit()};
+        }
+    }
+    canvas_begin(r);
+    float keep = expf(-dt * drag);
+    for (int i = 0; i < count;) {
+        spark *s = &sparks[i];
+        s->age += dt;
+        if (s->age >= s->life || s->y > rows) {
+            *s = sparks[--count];
+            continue;
+        }
+        s->vx *= keep;
+        s->vy = s->vy * keep + rows * 0.5f * dt;
+        s->x += s->vx * dt;
+        s->y += s->vy * dt;
+        float left = 1.0f - s->age / s->life;
+        color c = left > 0.85f ? TH.fg : faded(theme_level(MIN(s->hue, 1.0f)), roundf(MIN(left * 1.5f, 1.0f) * 10.0f) / 10.0f);
+        canvas_line(s->x, s->y, s->x - s->vx * 0.09f, s->y - s->vy * 0.09f, c);
+        i++;
+    }
+    canvas_show(r);
+    return count > 0 || beat.level > 0.01f;
+}
+
+/* A flight through the stars; loud music and bass speed it up. */
+static bool draw_stars(rect r, float dt)
+{
+    typedef struct {
+        float x, y, z;
+    } star;
+    static star stars[600];
+    static pulse beat;
+    static bool ready;
+    if (!ready)
+        for (size_t i = 0; i < LEN(stars); i++)
+            stars[i] = (star){random_unit() * 2 - 1, random_unit() * 2 - 1, 0.05f + 0.95f * random_unit()};
+    ready = true;
+    float kick = pulse_step(&beat, dt);
+    static float boost;
+    boost = MAX(boost * expf(-dt * 5.0f), kick);
+    float speed = beat.level < 0.01f ? 0 : beat.level * (0.25f + 0.9f * beat.bass * beat.bass + 0.8f * boost);
+    int n = CLAMP(r.w * r.h / 9, 24, (int)LEN(stars));
+    float cx = (float)r.w, cy = (float)r.h * 2.0f;
+    canvas_begin(r);
+    for (int i = 0; i < n; i++) {
+        star *s = &stars[i];
+        s->z -= speed * dt;
+        if (s->z < 0.03f || fabsf(s->x) > s->z * 1.05f || fabsf(s->y) > s->z * 1.05f) {
+            /* Out of sight: a new one appears in the distance. */
+            float z = 0.6f + 0.4f * random_unit();
+            *s = (star){(random_unit() * 2 - 1) * z, (random_unit() * 2 - 1) * z, z};
+        }
+        float tail = s->z + speed * 0.07f, near = 1.0f - s->z;
+        color c = faded(theme_level(roundf(near * 12.0f) / 12.0f), 0.3f + 0.7f * roundf(near * 12.0f) / 12.0f);
+        canvas_line(cx + s->x / s->z * cx, cy + s->y / s->z * cy, cx + s->x / tail * cx, cy + s->y / tail * cy, c);
+    }
+    canvas_show(r);
+    return speed > 0.002f;
 }
 
 static bool draw_wave(rect r)
@@ -267,7 +611,7 @@ static bool draw_vector(rect r, float dt)
                 float dx = ((float)x * 2 - cx) / cx, dy = ((float)y * 4 - cy) / cy;
                 scr_put(r.x + x, r.y + y, 0x2800u + v, on_bg(theme_level(sqrtf(dx * dx + dy * dy))));
             } else if (glow[i] > 0.12f) {
-                scr_put(r.x + x, r.y + y, 0x00b7, on_bg(color_mix(TH.bg, TH.grad[0], glow[i] * 0.8f)));
+                scr_put(r.x + x, r.y + y, 0x00b7, on_bg(faded(TH.grad[0], glow[i] * 0.8f)));
                 alive = true;
             }
         }
@@ -282,6 +626,7 @@ static void put_pixels(int x, int y, float top, float bottom)
     /* Coarse steps keep runs of equal colour, and so the output, short. */
     color a = theme_heat(roundf(top * 28.0f) / 28.0f), b = theme_heat(roundf(bottom * 28.0f) / 28.0f);
     if (a == b) scr_put(x, y, ' ', (style){TH.fg, a, 0});
+    else if (a == COL_DEFAULT) scr_put(x, y, 0x2584, (style){b, a, 0}); /* only a background can have it */
     else scr_put(x, y, 0x2580, (style){a, b, 0});
 }
 
@@ -363,6 +708,60 @@ static bool draw_fire(rect r, float dt)
     return alive;
 }
 
+/* ----------------------------------------------------------------- rain --- */
+
+/* Falling characters. Every column belongs to a band, which decides how often
+ * and how fast they fall. */
+static bool draw_rain(rect r, float dt)
+{
+    static const char glyphs[] = "0123456789ABCDEFGHJKLMNPRSTUVXYZ#$%&*+-/<=>?";
+    typedef struct {
+        float glow;
+        char ch;
+    } cell;
+    static cell *cells;
+    static float *drops; /* row of the falling end per column, below 0 for none */
+    static size_t cap, drops_cap;
+    static int w, h;
+    size_t n = (size_t)r.w * (size_t)r.h;
+    if (w != r.w || h != r.h) {
+        w = r.w;
+        h = r.h;
+        scratch((void **)&cells, &cap, n * sizeof *cells);
+        scratch((void **)&drops, &drops_cap, (size_t)w * sizeof *drops);
+        memset(cells, 0, n * sizeof *cells);
+        for (int x = 0; x < w; x++) drops[x] = -1;
+    }
+    float keep = expf(-dt * 70.0f / (float)(h + 10));
+    bool alive = false;
+    for (size_t i = 0; i < n; i++) cells[i].glow *= keep;
+    int bands = MIN(w, MAX_BANDS);
+    for (int x = 0; x < w; x++) {
+        float v = band_loudest(x * bands / w, bands);
+        if (drops[x] < 0) {
+            if (v < 0.05f || random_unit() > dt * (0.1f + 2.5f * v * v)) continue;
+            drops[x] = 0;
+            cells[x] = (cell){1, glyphs[rng_next() % (sizeof glyphs - 1)]};
+        }
+        float to = drops[x] + dt * (4.0f + (float)h * (0.35f + v));
+        for (int y = (int)drops[x] + 1; y <= (int)to && y < h; y++)
+            cells[(size_t)y * (size_t)w + (size_t)x] = (cell){1, glyphs[rng_next() % (sizeof glyphs - 1)]};
+        drops[x] = to < (float)h ? to : -1;
+        alive = true;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const cell *c = &cells[(size_t)y * (size_t)w + (size_t)x];
+            if (c->glow < 0.08f) continue;
+            alive = true;
+            bool end = drops[x] >= 0 && (int)drops[x] == y;
+            float g = ceilf(c->glow * 10.0f) / 10.0f;
+            scr_put(r.x + x, r.y + y, (uint32_t)c->ch,
+                    end ? (style){TH.fg, TH.bg, ATTR_BOLD} : on_bg(faded(theme_level(g), g)));
+        }
+    return alive;
+}
+
 /* ------------------------------------------------------------------- VU --- */
 
 static bool draw_vu(rect r, float dt)
@@ -425,16 +824,23 @@ bool vis_draw(vis_mode m, rect r, float dt)
 {
     if (r.w < 4 || r.h < 1) return false;
     dt = CLAMP(dt, 0.0f, 0.2f);
-    if (m == VIS_WAVE || m == VIS_VECTOR || m == VIS_VU) rate = player_tap(samples, FFT_SIZE);
+    if (m == VIS_WAVE || m == VIS_LOUDNESS || m == VIS_VECTOR || m == VIS_VU) rate = player_tap(samples, FFT_SIZE);
     else analyse();
     switch (m) {
     case VIS_BARS: return draw_bars(r, dt);
     case VIS_MIRROR: return draw_mirror(r, dt);
+    case VIS_CIRCLE: return draw_circle(r, dt);
     case VIS_WAVE: return draw_wave(r);
+    case VIS_LOUDNESS: return draw_loudness(r, dt);
     case VIS_SPECTROGRAM: return draw_spectrogram(r, dt);
+    case VIS_LANDSCAPE: return draw_landscape(r, dt);
+    case VIS_NOTES: return draw_notes(r, dt);
     case VIS_VECTOR: return draw_vector(r, dt);
     case VIS_VU: return draw_vu(r, dt);
     case VIS_FIRE: return draw_fire(r, dt);
+    case VIS_FIREWORKS: return draw_fireworks(r, dt);
+    case VIS_STARS: return draw_stars(r, dt);
+    case VIS_RAIN: return draw_rain(r, dt);
     case VIS_COUNT: break;
     }
     return false;

@@ -1199,6 +1199,7 @@ uint32_t player_tap(float *out, size_t frames)
 
     uint64_t have = MIN(end - MIN(floor, end), (uint64_t)frames);
     memset(out, 0, sizeof(float) * 2 * (frames - have));
+    if (!have) return rate;
     out += (frames - have) * 2;
     uint64_t at = (end - have) & RING_MASK, first = MIN(have, RING_FRAMES - at);
     memcpy(out, P.ring + at * 2, sizeof(float) * 2 * first);

@@ -191,3 +191,7 @@ Output must be interleaved float at the native rate.
 Add a value to `vis_mode`, a name to `names` and a draw function to `vis.c`. The
 function gets a rectangle and the elapsed time, and returns `false` when the
 picture has come to rest, so that the program can go back to sleep.
+
+`band_level` gives the spectrum, `pulse_step` the loudness and the beats, `canvas_*`
+draws dots and lines with braille characters. The unit tests draw every visualizer in
+several sizes and check that it comes to rest in silence.

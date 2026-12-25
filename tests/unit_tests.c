@@ -27,6 +27,7 @@
 #include "stats.h"
 #include "stream.h"
 #include "tags.h"
+#include "vis.h"
 
 static int checks, failures;
 #define CHECK(c)                                                         \
@@ -203,6 +204,43 @@ static void test_fft(void)
     CHECK(fabsf(r[700] - 0.25f) < 0.01f);
     CHECK(l[700] < 1e-6f && r[100] < 1e-6f); /* no crosstalk */
     CHECK(l[300] < 1e-6f);
+}
+
+static void test_notes(void)
+{
+    static float in[FFT_SIZE * 2], l[FFT_BINS], r[FFT_BINS];
+    static const unsigned rates[] = {44100, 48000, 96000};
+    float v[12];
+    for (size_t k = 0; k < LEN(rates); k++)
+        for (int midi = 60; midi < 96; midi++) { /* C4 to B6, one at a time */
+            float hz = 440.0f * exp2f((float)(midi - 69) / 12.0f);
+            for (int i = 0; i < FFT_SIZE * 2; i++) in[i] = 0.3f * sinf(2 * (float)M_PI * hz * (float)(i / 2) / (float)rates[k]);
+            fft_stereo_power(in, l, r);
+            fft_notes(l, rates[k], v);
+            int best = 0;
+            float others = 0;
+            for (int i = 1; i < 12; i++) best = v[i] > v[best] ? i : best;
+            for (int i = 0; i < 12; i++) others = i == best ? others : MAX(others, v[i]);
+            CHECK(best == midi % 12 && v[best] > 0.2f && others < v[best] * 0.1f);
+        }
+    memset(l, 0, sizeof l);
+    fft_notes(l, 48000, v);
+    for (int i = 0; i < 12; i++) CHECK(v[i] == 0);
+}
+
+/* Every visualizer in every size, without a player: must stay inside its
+ * rectangle's limits and come to rest in silence. */
+static void test_visualizers(void)
+{
+    static const rect sizes[] = {{0, 0, 4, 1}, {0, 0, 5, 9}, {2, 1, 11, 3}, {1, 1, 60, 5}, {1, 2, 200, 60}, {0, 0, 900, 2}};
+    for (int m = 0; m < VIS_COUNT; m++) {
+        CHECK(*vis_name((vis_mode)m) && vis_find(vis_name((vis_mode)m)) == m);
+        bool alive = true;
+        for (size_t k = 0; k < LEN(sizes); k++)
+            for (int i = 0; i < 8; i++) alive = vis_draw((vis_mode)m, sizes[k], i & 1 ? 0.2f : 0.03f);
+        CHECK(!alive);
+    }
+    CHECK(vis_find("landscape") == VIS_LANDSCAPE && vis_find("nothing") < 0);
 }
 
 static void put16(buf *b, unsigned v) { buf_add(b, (uint8_t[]){(uint8_t)v, (uint8_t)(v >> 8)}, 2); }
@@ -1194,6 +1232,8 @@ int main(void)
     test_lists();
     test_playlist_files();
     test_fft();
+    test_notes();
+    test_visualizers();
     test_loudness();
     test_equalizer();
     test_lyrics();
