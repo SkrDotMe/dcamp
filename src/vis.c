@@ -391,7 +391,8 @@ static bool draw_circle(rect r, float dt)
     return alive;
 }
 
-/* Spectra as a mountain range that moves away from the viewer. */
+/* Spectra as a mountain range that drifts away from the viewer. The nearest
+ * ridge follows the music and keeps its shape once the next one appears. */
 static bool draw_landscape(rect r, float dt)
 {
     enum { DEPTH = 32 };
@@ -405,12 +406,15 @@ static bool draw_landscape(rect r, float dt)
         n = want;
         memset(hist, 0, sizeof hist);
     }
-    for (due = MIN(due + dt * 9.0f, 3.0f); due >= 1.0f; due -= 1.0f) {
-        head = (head + 1) % DEPTH;
-        for (int b = 0; b < n; b++) {
-            float v = band_loudest(b, n);
-            hist[head][b] = v * v;
-        }
+    const float ridges_per_s = 2.0f;
+    for (due += dt * ridges_per_s; due >= 1.0f; due -= 1.0f) {
+        int next = (head + 1) % DEPTH;
+        memcpy(hist[next], hist[head], sizeof hist[next]);
+        head = next;
+    }
+    for (int b = 0; b < n; b++) {
+        float v = band_loudest(b, n), *near = &hist[head][b];
+        *near += (v * v - *near) * (1.0f - expf(-dt * (v * v > *near ? 20.0f : 5.0f)));
     }
     scratch((void **)&top, &cap, (size_t)cols * sizeof *top);
     for (int x = 0; x < cols; x++) top[x] = rows;
