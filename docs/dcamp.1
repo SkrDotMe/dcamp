@@ -1,4 +1,4 @@
-.TH DCAMP 1 "2026-12-26" "dcamp 1.5.0" "User Commands"
+.TH DCAMP 1 "2026-12-26" "dcamp 1.6.0" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
@@ -18,7 +18,9 @@ queue and the position of the last session.
 .SH OPTIONS
 .TP
 .BR \-t ", " \-\-theme " \fINAME\fR"
-Use a colour theme. The choice is remembered.
+Use a colour theme, or
+.BR shared ,
+the one that the dc programs have in common. The choice is remembered.
 .TP
 .BR \-v ", " \-\-visualizer " \fINAME\fR"
 Use a visualizer style.
@@ -113,7 +115,9 @@ Index of the music library. It can be deleted at any time.
 User themes.
 .TP
 .I ~/.config/dc/config
-Optional settings shared by the dc programs:
+Optional settings shared by the dc programs. The key
+.B s
+in the choice of themes writes the theme here:
 .BR theme ,
 .BR background " (theme or terminal) and"
 .BR color " (none, 16, 256 or true)."

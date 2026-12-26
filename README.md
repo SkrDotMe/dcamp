@@ -236,14 +236,18 @@ variables are respected.
 | `aurora`, `forest`, `candy`, `lagoon`, `neon`, `fjord`, `harvest` | more colorful ones |
 | `slate`, `teletext` | calm grays; bright colors on black, like on an old TV |
 
-Press `t` and go through them with the arrow keys. `Enter` keeps the one on the
-screen, `Esc` brings the old one back.
+Press `t` and go through them with the arrow keys:
+
+- `shared` is the first one, and what dcamp uses if you choose nothing: the theme that
+  the dc programs have in common, or `default` if there is none.
+- `Enter` keeps the one on the screen for dcamp only.
+- `s` makes it the shared theme of all dc programs.
+- `Esc` brings the old one back.
 
 ### Settings shared by the dc programs
 
-This is optional. If you make the file `~/.config/dc/config`, all dc programs that
-know it take their theme from there, and choosing one in any of them changes it for
-all:
+This is optional. All dc programs that know the file `~/.config/dc/config` take their
+theme from there. `s` in the choice of themes makes it, or you can write it yourself:
 
 ```ini
 theme = nord
@@ -251,8 +255,8 @@ background = theme   # or terminal: leave the background alone
 color = auto         # or none, 16, 256, true
 ```
 
-If it has a theme, dcamp starts with that, not with the last one used. `--theme`
-goes before it. Your own themes can be in `~/.config/dc/themes/NAME.theme`, with lines such as
+A theme chosen only for dcamp, or with `--theme`, goes before it. A theme of your own that
+only dcamp has cannot be shared. Your own themes can be in `~/.config/dc/themes/NAME.theme`, with lines such as
 `background = #101418`; the names of the colors are in `dckit.h`.
 
 ### Custom themes

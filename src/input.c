@@ -111,6 +111,12 @@ static void menu_accept(void)
     if (A.menu.on_select) A.menu.on_select(i); /* may open another dialog */
 }
 
+static void menu_for_all(void)
+{
+    A.modal = MODAL_NONE;
+    A.menu.on_all(A.menu.cur);
+}
+
 static void menu_cancel(void)
 {
     A.modal = MODAL_NONE;
@@ -125,6 +131,9 @@ static void menu_key(const event *ev)
     case KEY_DOWN: case 'j': menu_move(cur + 1 < n ? cur + 1 : 0); break;
     case 't': case 'T': /* the theme menu: the key that opened it goes on */
         if (A.menu.on_move) menu_move(ev->key == 't' ? (cur + 1) % n : (cur + n - 1) % n);
+        break;
+    case 's':
+        if (A.menu.on_all) menu_for_all();
         break;
     case KEY_PGUP: menu_move(cur - page); break;
     case KEY_PGDN: menu_move(cur + page); break;
@@ -262,24 +271,34 @@ static void prompt_key(const event *ev)
 
 /* ----------------------------------------------------- dialog contents --- */
 
-static void theme_preview(int i) { theme_select(i); }
+/* The shared one is the first in the menu, and then the themes. */
+static void theme_preview(int i) { theme_select(i - 1); }
 static void theme_revert(void) { theme_select(A.menu.saved); }
 
-static void theme_chosen(int i)
+static void theme_keep(int i, bool for_all)
 {
-    char msg[128] = "";
-    theme_select(i);
-    if (!theme_save(msg, sizeof msg)) toast_error("Theme %s", msg);
-    else if (*msg) toast("Theme %s, %s", TH.name, msg);
+    char msg[128], name[80];
+    theme_select(i - 1);
+    bool ok = theme_save(for_all, msg, sizeof msg);
+    theme_choice_name(theme_current(), name, sizeof name);
+    if (ok) toast("Theme %s, %s", name, msg);
+    else toast_error("Theme %s, %s", name, msg);
 }
+
+static void theme_chosen(int i) { theme_keep(i, false); }
+static void theme_for_all(int i) { theme_keep(i, true); }
 
 static void open_theme_menu(void)
 {
-    open_menu("Theme", theme_chosen);
-    for (int i = 0; i < theme_count(); i++) menu_add(theme_get(i)->name);
+    char name[80];
+    theme_select(theme_current()); /* the shared one may have changed */
+    open_menu("Theme: Enter here, s for all", theme_chosen);
+    for (int i = -1; i < theme_count(); i++) menu_add(theme_choice_name(i, name, sizeof name));
     A.menu.on_move = theme_preview;
     A.menu.on_cancel = theme_revert;
-    A.menu.cur = A.menu.saved = theme_current();
+    A.menu.on_all = theme_for_all;
+    A.menu.saved = theme_current();
+    A.menu.cur = A.menu.saved + 1;
 }
 
 static void sort_selected(int i)

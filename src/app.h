@@ -55,6 +55,7 @@ typedef struct {
     void (*on_select)(int i);
     void (*on_move)(int i);  /* optional live preview */
     void (*on_cancel)(void); /* optional */
+    void (*on_all)(int i);   /* optional: s, for all dc programs */
 } menu;
 
 typedef struct {
