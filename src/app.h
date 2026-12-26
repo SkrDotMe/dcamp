@@ -130,8 +130,10 @@ typedef struct {
     uint64_t play_seq;
     repeat_mode repeat;
     bool shuffle;
-    int volume; /* percent */
+    int volume; /* percent, of the output in use if the system tells it */
     bool muted;
+    bool system_volume; /* it does, so the player itself does not turn it down */
+    int own_volume;     /* of the player, for when it does not */
     gain_mode gain;
     eq_settings eq;
     int eq_band; /* selected in the dialog */

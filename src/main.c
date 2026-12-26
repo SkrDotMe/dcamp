@@ -15,6 +15,7 @@
 #include "decoder.h"
 #include "mpris.h"
 #include "remote.h"
+#include "sound.h"
 #include "tags.h"
 
 static void usage(FILE *f)
@@ -143,15 +144,16 @@ static void run(int sig_fd)
         int timeout = next_timeout(next_frame, animate);
         if (esc_wait) timeout = timeout < 0 ? 25 : MIN(timeout, 25);
 
-        struct pollfd p[6 + 1 + REMOTE_FDS] = {
+        struct pollfd p[7 + 1 + REMOTE_FDS] = {
             {STDIN_FILENO, POLLIN, 0},
             {sig_fd, POLLIN, 0},
             {player_event_fd(), POLLIN, 0},
             {worker_event_fd(), POLLIN, 0},
             {library_event_fd(), POLLIN, 0},
             {stations_event_fd(), POLLIN, 0},
+            {sound_fd(), POLLIN, 0},
         };
-        int n = 6, bus = n;
+        int n = 7, bus = n;
         n += mpris_fds(p + n);
         int remote = n;
         n += remote_fds(p + n);
@@ -361,6 +363,7 @@ int main(int argc, char **argv)
         return 1;
     }
     app_load_state();
+    if (!null_output) sound_init();
     if (theme_name) theme_select(theme_choice(theme_name));
     if (vis) A.vis = (vis_mode)vis_find(vis);
     if (fps) A.fps = CLAMP(fps, 5, 60);
@@ -397,6 +400,7 @@ int main(int argc, char **argv)
     term_close();
     if (saved_err >= 0) dup2(saved_err, STDERR_FILENO);
     app_save_state();
+    sound_quit();
     remote_shutdown();
     mpris_shutdown();
     worker_shutdown();

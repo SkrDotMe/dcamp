@@ -24,6 +24,7 @@
 #include "lyrics.h"
 #include "player.h"
 #include "playlist.h"
+#include "sound.h"
 #include "stations.h"
 #include "stats.h"
 #include "stream.h"
@@ -1255,10 +1256,86 @@ static void test_theme_choice(void)
     free(conf), free(dc);
 }
 
+/* A program that answers as wpctl or pactl does, and writes down what it is told. */
+static void fake(const char *name, const char *script)
+{
+    char *p = path_join(dir, name);
+    write_file(p, script, strlen(script));
+    chmod(p, 0755);
+    free(p);
+}
+
+static bool sound_becomes(int volume, bool muted)
+{
+    int v = -1;
+    bool m = false;
+    for (int i = 0; i < 500; i++) {
+        sound_poll(20);
+        if (sound_get(&v, &m) && v == volume && m == muted) return true;
+        usleep(10000);
+    }
+    printf("the volume is %d%s\n", v, m ? ", muted" : "");
+    return false;
+}
+
+static void test_sound(void)
+{
+    static const char tool[] = "#!/bin/sh\ncd \"${0%/*}\"\ncase $1 in get-volume|get-sink-volume) cat out;;\n"
+                               "get-sink-mute) ;;\n*) echo \"$*\" >> told;; esac\n";
+    char *path = xstrdup(getenv("PATH")), *with = NULL, *told = path_join(dir, "told"), *text;
+    int v;
+    bool m;
+    if (asprintf(&with, "%s:/usr/bin:/bin", dir) < 0) return;
+    setenv("PATH", dir, 1);
+    sound_init();
+    CHECK(sound_timeout(1000) == -1 && sound_fd() == -1 && !sound_get(&v, &m));
+    setenv("PATH", with, 1);
+
+    fake("out", "Volume: 0.45\n");
+    fake("wpctl", tool);
+    sound_init();
+    CHECK(sound_fd() >= 0 && !sound_get(&v, &m));
+    CHECK(sound_becomes(45, false));
+    fake("out", "Volume: 1.20 [MUTED]\n"); /* another output */
+    CHECK(sound_becomes(120, true));
+    sound_set(115, false);
+    sound_set(100, false);
+    sound_set(5, false); /* the ones between may be left out, the last one not */
+    CHECK(sound_get(&v, &m) && v == 5 && !m);
+    sound_quit();
+    text = read_file(told, 4096, NULL);
+    CHECK(text && strstr(text, "set-mute @DEFAULT_AUDIO_SINK@ 0\n"));
+    CHECK(text && strstr(text, "set-volume @DEFAULT_AUDIO_SINK@ 0.05\n"));
+    free(text);
+    unlink(told);
+
+    fake("wpctl", "#!/bin/sh\nexit 1\n");
+    fake("pactl", tool);
+    fake("out", "Volume: front-left: 39322 /  60% / -13.31 dB,   front-right: 26214 /  40% / -23.88 dB\n"
+                "        balance -0.33\nMute: yes\n");
+    sound_init();
+    CHECK(sound_becomes(60, true));
+    sound_set(60, false); /* only the mute */
+    sound_quit();
+    text = read_file(told, 4096, NULL);
+    CHECK(text && !strcmp(text, "set-sink-mute @DEFAULT_SINK@ 0\n"));
+    free(text);
+
+    setenv("PATH", path, 1);
+    static const char *const files[] = {"out", "told", "wpctl", "pactl"};
+    for (size_t i = 0; i < LEN(files); i++) {
+        char *p = path_join(dir, files[i]);
+        unlink(p);
+        free(p);
+    }
+    free(path), free(with), free(told);
+}
+
 int main(void)
 {
     if (!mkdtemp(dir)) return 1;
     test_theme_choice();
+    test_sound();
     test_text();
     test_parsing();
     test_paths();

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "sound.h"
 #include "stats.h"
 
 /* Shuffle keys: history grows from 1, "play next" sits between, the rest is
@@ -323,14 +324,23 @@ void app_seek_by(double s)
 static void apply_volume(void)
 {
     /* A cubic curve makes equal steps sound about equally large. */
-    float v = A.muted ? 0.0f : (float)A.volume / 100.0f * A.sleep_gain;
+    float v = (A.system_volume ? 1.0f : A.muted ? 0.0f : (float)A.volume / 100.0f) * A.sleep_gain;
     player_set_volume(v * v * v);
     A.dirty = true;
 }
 
 void app_set_volume(int percent)
 {
-    A.volume = CLAMP(percent, 0, 100);
+    if (A.system_volume) {
+        /* It can be over 100 already: then it can come down, but not go up. */
+        int most = MAX(MIN(A.volume, percent), 100);
+        A.volume = CLAMP(percent, 0, most);
+        A.muted = false;
+        sound_set(A.volume, A.muted);
+        A.dirty = true;
+        return;
+    }
+    A.volume = A.own_volume = CLAMP(percent, 0, 100);
     A.muted = false;
     apply_volume();
 }
@@ -338,6 +348,7 @@ void app_set_volume(int percent)
 void app_toggle_mute(void)
 {
     A.muted = !A.muted;
+    if (A.system_volume) sound_set(A.volume, A.muted);
     apply_volume();
 }
 
@@ -1192,8 +1203,29 @@ static void poll_player(void)
     }
 }
 
+/* Somebody is more likely to change the volume while there is something to hear. */
+static int sound_every(void) { return A.st.state == PLAYER_PLAYING ? 1000 : 2000; }
+
+/* The keys of the keyboard and other programs change it too, and so do headphones. */
+static void poll_sound(void)
+{
+    int volume;
+    bool muted;
+    sound_poll(sound_every());
+    if (!sound_get(&volume, &muted)) return;
+    if (A.system_volume && volume == A.volume && muted == A.muted) return;
+    A.volume = volume;
+    A.muted = muted;
+    if (!A.system_volume) {
+        A.system_volume = true;
+        apply_volume();
+    }
+    A.dirty = true;
+}
+
 void app_poll(void)
 {
+    poll_sound();
     poll_worker();
     poll_library();
     poll_stations();
@@ -1222,6 +1254,8 @@ int app_timeout(void)
             at = MIN(at, now + (uint64_t)(MAX(A.lyrics.v[next].time - A.st.position, 0) * 1e9));
         if (A.lyrics_moved) at = MIN(at, A.lyrics_moved + FOLLOW_NS);
     }
+    int sound = sound_timeout(sound_every());
+    if (sound >= 0) at = MIN(at, now + (uint64_t)sound * 1000000);
     if (at == UINT64_MAX) return -1;
     return at > now ? (int)MIN((at - now) / 1000000, (uint64_t)3600000) + 1 : 0;
 }
@@ -1241,7 +1275,7 @@ void app_init(void)
     A.list_dir = path_join(data, "playlists");
     free(data);
     A.vis_strip = true;
-    A.volume = 70;
+    A.volume = A.own_volume = 70;
     A.fps = 30;
     A.gain = GAIN_ALBUM;
     A.eq.on = true;
@@ -1287,7 +1321,7 @@ void app_load_state(void)
         } else if (!strcmp(l, "visualizer_panel")) {
             A.vis_strip = clamp_int(v, 0, 1);
         } else if (!strcmp(l, "volume")) {
-            A.volume = clamp_int(v, 0, 100);
+            A.volume = A.own_volume = clamp_int(v, 0, 100);
         } else if (!strcmp(l, "repeat")) {
             A.repeat = (repeat_mode)clamp_int(v, 0, 2);
         } else if (!strcmp(l, "shuffle")) {
@@ -1351,7 +1385,7 @@ void app_save_state(void)
     buf b = {0};
     buf_printf(&b, "own_theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n",
                theme_current() < 0 ? "shared" : TH.name,
-               vis_name(A.vis), A.vis_strip, A.volume, (int)A.repeat, A.shuffle);
+               vis_name(A.vis), A.vis_strip, A.own_volume, (int)A.repeat, A.shuffle);
     buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
     buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
     for (int i = 0; i < EQ_BANDS; i++) buf_printf(&b, "%d%c", A.eq.db[i], i + 1 < EQ_BANDS ? ' ' : '\n');

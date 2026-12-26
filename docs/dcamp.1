@@ -1,4 +1,4 @@
-.TH DCAMP 1 "2026-12-26" "dcamp 1.6.0" "User Commands"
+.TH DCAMP 1 "2026-12-27" "dcamp 1.6.1" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
@@ -76,7 +76,8 @@ Go to a time, or jump forwards or backwards. The time is given in seconds, as
 M:SS or as H:MM:SS.
 .TP
 .BR \-\-volume " [\fB+\fR|\fB\-\fR]\fIN\fR"
-Set the volume in percent, or change it.
+Set the volume in percent, or change it. It is the volume of the output in use, or that
+of the player itself if neither PipeWire nor PulseAudio tells it.
 .TP
 .BR \-\-sleep " \fIMINUTES\fR"
 Fade the music out and pause when the time is up. \fBtrack\fR stops after the

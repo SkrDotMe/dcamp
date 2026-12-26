@@ -153,6 +153,13 @@ for example one called "Radio". Playlists with stations from other programs work
 A station cannot be rewound. After a pause it continues with what is on the air then.
 If the connection breaks down, dcamp tries to restore it for about half a minute.
 
+### Volume
+
+The volume is that of the output in use, the same that the keys of the keyboard
+change, so it follows when headphones are plugged in. It comes from PipeWire
+(`wpctl`) or PulseAudio (`pactl`), and `m` mutes that output. Without them, dcamp has
+a volume of its own.
+
 ### Equalizer
 
 `e` opens ten sliders from 31 Hz to 16 kHz. The left and right arrows choose a
