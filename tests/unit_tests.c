@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "theme.h"
 #include "dbus.h"
 #include "eq.h"
 #include "fft.h"
@@ -1223,9 +1224,41 @@ static void test_station_lists(void)
     free(file), free(history);
 }
 
+/* What was chosen: a theme, or the one that the dc programs share. */
+static void test_theme_choice(void)
+{
+    char *dc = path_join(dir, "dc"), *conf = path_join(dc, "config"), msg[128], name[80];
+    setenv("XDG_CONFIG_HOME", dir, 1);
+    theme_init(dir);
+    CHECK(theme_current() == -1 && !strcmp(TH.name, "default"));
+    theme_restore("nord", true); /* the last one used, before version 1.6 */
+    CHECK(!strcmp(TH.name, "nord") && theme_current() >= 0);
+    theme_restore("default", true);
+    CHECK(theme_current() == -1);
+    CHECK(theme_choice("Shared") == -1 && theme_choice("nonsense") == -2);
+    theme_select(theme_choice("gruvbox"));
+    CHECK(theme_save(false, msg, sizeof msg) && !strcmp(TH.name, "gruvbox") && access(conf, F_OK));
+    CHECK(theme_save(true, msg, sizeof msg) && theme_current() == -1 && !strcmp(TH.name, "gruvbox"));
+    CHECK(!strcmp(theme_choice_name(-1, name, sizeof name), "shared (gruvbox)"));
+    theme_init(dir);
+    theme_restore("nord", true);
+    CHECK(theme_current() == -1 && !strcmp(TH.name, "gruvbox"));
+    theme_restore("nord", false);
+    CHECK(theme_current() >= 0 && !strcmp(TH.name, "nord"));
+    theme_restore("shared", false);
+    CHECK(theme_current() == -1 && !strcmp(TH.name, "gruvbox"));
+    theme_restore("gone", false);
+    CHECK(theme_current() == -1);
+    unsetenv("XDG_CONFIG_HOME");
+    unlink(conf);
+    rmdir(dc);
+    free(conf), free(dc);
+}
+
 int main(void)
 {
     if (!mkdtemp(dir)) return 1;
+    test_theme_choice();
     test_text();
     test_parsing();
     test_paths();

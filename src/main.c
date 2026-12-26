@@ -261,6 +261,7 @@ int main(int argc, char **argv)
         case 'n': null_output = true; break;
         case 'l':
             puts("Themes:");
+            puts("  shared");
             for (int i = 0; i < theme_count(); i++) printf("  %s\n", theme_get(i)->name);
             puts("Visualizers:");
             for (int i = 0; i < VIS_COUNT; i++) printf("  %s\n", vis_name((vis_mode)i));
@@ -327,7 +328,7 @@ int main(int argc, char **argv)
         fprintf(stderr, APP_NAME ": not a folder: %s\n", library);
         return 2;
     }
-    if (theme_name && theme_find(theme_name) < 0) {
+    if (theme_name && theme_choice(theme_name) < -1) {
         fprintf(stderr, APP_NAME ": unknown theme '%s' (see --list)\n", theme_name);
         return 2;
     }
@@ -360,8 +361,7 @@ int main(int argc, char **argv)
         return 1;
     }
     app_load_state();
-    if (theme_shared() >= 0) theme_select(theme_shared()); /* goes before the last used one */
-    if (theme_name) theme_select(theme_find(theme_name));
+    if (theme_name) theme_select(theme_choice(theme_name));
     if (vis) A.vis = (vis_mode)vis_find(vis);
     if (fps) A.fps = CLAMP(fps, 5, 60);
     if (gain >= 0) player_set_gain_mode(A.gain = (gain_mode)gain);

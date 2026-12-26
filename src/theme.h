@@ -25,14 +25,19 @@ int theme_init(const char *dir);
 int theme_count(void);
 const theme *theme_get(int i);
 int theme_find(const char *name); /* case-insensitive, -1 if unknown */
+/* What can be chosen: the number of a theme, or -1 for the one that the dc
+ * programs share (~/.config/dc/config), which is what is used without a choice. */
+int theme_choice(const char *name); /* also "shared"; -2 if unknown */
+const char *theme_choice_name(int i, char *out, size_t size);
 int theme_current(void);
 void theme_select(int i);
-/* The settings that the dc programs share (~/.config/dc/config), if the user
- * has them: the theme and the bits of colour (0, 4, 8, 24), or -1. */
-int theme_shared(void);
+/* The choice in the state file; old: as versions before 1.6 wrote it. */
+void theme_restore(const char *name, bool old);
+/* The bits of colour in the shared settings (0, 4, 8, 24), or -1. */
 int theme_color_bits(void);
-/* Keeps the active theme in them. False and the reason if that fails. */
-bool theme_save(char *msg, size_t size);
+/* Makes the choice the shared theme, or tells that it is for dcamp only: then it
+ * goes to the state file with the rest. False and the reason if that fails. */
+bool theme_save(bool for_all, char *msg, size_t size);
 
 color color_mix(color a, color b, float t);
 /* Visualizer colour for a level between 0 and 1. */

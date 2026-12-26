@@ -20,7 +20,7 @@ static const theme own[] = {
 };
 
 static theme *themes;
-static int count, current;
+static int count, current = DK_SHARED; /* what is chosen: a theme or DK_SHARED */
 static struct dk_config shared;
 
 static const struct {
@@ -106,7 +106,7 @@ int theme_init(const char *dir)
     }
     if (d) closedir(d);
     for (int i = 0; i < count && !shared.background; i++) themes[i].bg = COL_DEFAULT;
-    theme_select(0);
+    theme_select(DK_SHARED);
     return count;
 }
 
@@ -121,18 +121,44 @@ int theme_find(const char *name)
     return dk_theme_find(name); /* an old name */
 }
 
-int theme_shared(void) { return shared.theme; }
+int theme_choice(const char *name)
+{
+    int i = theme_find(name);
+    return !strcasecmp(name, "shared") ? DK_SHARED : i < 0 ? DK_NO_THEME : i;
+}
+
+const char *theme_choice_name(int i, char *out, size_t size)
+{
+    if (i < dk_theme_count()) return dk_choice_name(i, out, size);
+    snprintf(out, size, "%s", themes[i].name);
+    return out;
+}
+
+/* Until version 1.6 the last theme was written even if nobody had chosen it, and
+ * the shared one went before it. */
+void theme_restore(const char *name, bool old)
+{
+    int i = theme_choice(name);
+    theme_select(i == DK_NO_THEME || (old && (!i || shared.theme >= 0)) ? DK_SHARED : i);
+}
+
 int theme_color_bits(void) { return shared.color; }
 
-bool theme_save(char *msg, size_t size)
+bool theme_save(bool for_all, char *msg, size_t size)
 {
-    return !shared.found || !dk_save_theme(NULL, TH.name, msg, size);
+    if (current >= dk_theme_count()) { /* a theme of dcamp only */
+        snprintf(msg, size, for_all ? "not saved for all: the others do not have it" : "saved for this program");
+        return !for_all;
+    }
+    int now = dk_choice_save(NULL, current, for_all, msg, size);
+    if (now != DK_NO_THEME) theme_select(now);
+    return now != DK_NO_THEME;
 }
 
 void theme_select(int i)
 {
-    current = CLAMP(i, 0, count - 1);
-    TH = themes[current];
+    current = CLAMP(i, DK_SHARED, count - 1);
+    TH = themes[current < 0 ? dk_choice_theme(current) : current];
 }
 
 color color_mix(color a, color b, float t)

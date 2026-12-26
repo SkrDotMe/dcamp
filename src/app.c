@@ -1279,8 +1279,9 @@ void app_load_state(void)
         if (!v) continue;
         *v++ = 0;
         if (!strcmp(l, "theme")) {
-            int i = theme_find(v);
-            if (i >= 0) theme_select(i);
+            theme_restore(v, true);
+        } else if (!strcmp(l, "own_theme")) {
+            theme_restore(v, false);
         } else if (!strcmp(l, "visualizer")) {
             A.vis = (vis_mode)MAX(vis_find(v), 0);
         } else if (!strcmp(l, "visualizer_panel")) {
@@ -1348,7 +1349,8 @@ void app_save_state(void)
     mkdir_p(dir);
     free(dir);
     buf b = {0};
-    buf_printf(&b, "theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n", TH.name,
+    buf_printf(&b, "own_theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n",
+               theme_current() < 0 ? "shared" : TH.name,
                vis_name(A.vis), A.vis_strip, A.volume, (int)A.repeat, A.shuffle);
     buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
     buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
