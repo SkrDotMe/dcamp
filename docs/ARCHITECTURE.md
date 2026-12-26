@@ -153,7 +153,9 @@ start.
 `dcamp --next` connects to the Unix socket of the running player, sends commands
 separated by NUL bytes, closes its sending side and prints the answer. Only the
 same user can open the socket. The first player that starts owns it, which a lock
-file decides.
+file decides. Another program can draw a visualizer of its own: `levels 24` answers
+`levels=` and the spectrum at that moment in 24 bars (1 to 128) from the low sounds
+to the high ones, 0 to 100 each. dcos asks for them 10 times a second.
 
 `mpris.c` publishes `org.mpris.MediaPlayer2.dcamp` on the session bus. After each
 round of the event loop it compares the state with what was last announced and

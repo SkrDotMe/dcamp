@@ -98,6 +98,12 @@ static float band_level(const float *p, int b, int n)
 
 static float band_loudest(int b, int n) { return MAX(band_level(power[0], b, n), band_level(power[1], b, n)); }
 
+void vis_levels(float *out, int n)
+{
+    analyse();
+    for (int i = 0; i < n; i++) out[i] = band_loudest(i, n);
+}
+
 /* Follows the sound for the modes that move with the beat. */
 typedef struct {
     float slow[24], usual, wait;

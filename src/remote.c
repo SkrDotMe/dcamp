@@ -14,6 +14,7 @@
 
 #include "app.h"
 #include "stats.h"
+#include "vis.h"
 
 #define MAX_CLIENTS (REMOTE_FDS - 1)
 #define MAX_REQUEST (1u << 20)
@@ -81,6 +82,16 @@ static void status(buf *out)
     else buf_str(out, "sleep=off\n");
 }
 
+/* Asked many times a second by a program that draws a visualizer of its own. */
+static void levels(int n, buf *out)
+{
+    float v[128];
+    n = CLAMP(n, 1, (int)LEN(v));
+    vis_levels(v, n);
+    buf_str(out, "levels=");
+    for (int i = 0; i < n; i++) buf_printf(out, "%d%c", (int)(v[i] * 100 + 0.5f), i + 1 < n ? ' ' : '\n');
+}
+
 static bool execute(const char *cmd, strlist *add, buf *out)
 {
     const char *arg = strchr(cmd, ' ');
@@ -93,6 +104,10 @@ static bool execute(const char *cmd, strlist *add, buf *out)
             return false;
         }
         strlist_push(add, xstrdup(arg));
+        return true;
+    }
+    if (IS("levels")) { /* nothing changes on the screen */
+        levels(atoi(arg), out);
         return true;
     }
     if (add->n) { /* keep the order of "add" and what follows */
