@@ -23,8 +23,8 @@ const help_line help_lines[] = {
     {"5  F", "search the whole music library"},
     {"6  y", "lyrics of the current track"},
     {"7", "find radio stations on the internet"},
-    {"v  V", "next / previous visualizer style"},
-    {"f  b", "full screen visualizer, show or hide its panel"},
+    {"v  V", "next / previous visualizer style, or off"},
+    {"f  b", "full screen visualizer, turn it off or on"},
     {"t", "choose a theme with live preview"},
     {"*", "add the track to the favourites or remove it"},
     {"/  Esc", "filter the list, clear the filter and marks"},
@@ -523,10 +523,26 @@ static void open_path_accepted(const char *text)
 
 /* ------------------------------------------------------------- actions --- */
 
+static bool vis_off(void) { return !A.vis_full && !A.vis_strip; }
+
+static void turn_vis(bool on)
+{
+    A.vis_strip = on;
+    if (!on) A.vis_full = false;
+    toast("Visualizer: %s", on ? vis_name(A.vis) : "off");
+}
+
+/* Off comes after the last style. Full screen has only the styles. */
 static void set_vis(int step)
 {
-    A.vis = (vis_mode)((A.vis + VIS_COUNT + step) % VIS_COUNT);
-    if (!A.vis_full && !A.vis_strip) A.vis_strip = true;
+    int first = step > 0 ? 0 : VIS_COUNT - 1, last = VIS_COUNT - 1 - first;
+    bool at_last = (int)A.vis == last;
+    if (!A.vis_full && A.vis_strip && at_last) {
+        turn_vis(false);
+        return;
+    }
+    A.vis = (vis_mode)(vis_off() || at_last ? first : (int)A.vis + step);
+    if (vis_off()) A.vis_strip = true;
     toast("Visualizer: %s", vis_name(A.vis));
 }
 
@@ -860,7 +876,7 @@ static bool global_key(const event *ev)
     case 'v': set_vis(1); break;
     case 'V': set_vis(-1); break;
     case 'f': A.vis_full = !A.vis_full; break;
-    case 'b': A.vis_strip = !A.vis_strip; break;
+    case 'b': turn_vis(vis_off()); break;
     case 't': case 'T': open_theme_menu(); break;
     case '?': case KEY_F1: A.modal = MODAL_HELP; A.help_top = 0; break;
     case 'q': case CTRL('c'): A.quit = true; break;

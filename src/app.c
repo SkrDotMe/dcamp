@@ -19,6 +19,7 @@
 #define SLEEP_FADE_NS 30000000000u
 #define FOLLOW_NS 6000000000u /* lyrics follow the music again after scrolling */
 #define THEME_NS 500000000u /* how often a new shared theme is looked for */
+#define VIS_SAVE_NS 1000000000u /* from a change of the visualizer to saving it */
 #define AUTO_LENGTH 200       /* tracks in a generated list */
 
 app A;
@@ -1236,9 +1237,27 @@ static void poll_theme(void)
     if (theme_follow()) A.dirty = true;
 }
 
+/* The visualizer is saved soon after a change and not only on exit, so that the
+ * choice holds even if the program is killed. */
+static int vis_seen;
+static uint64_t vis_save_at;
+
+static int vis_state(void) { return A.vis * 4 + A.vis_full * 2 + A.vis_strip; }
+
+static void poll_vis(void)
+{
+    if (vis_seen != vis_state()) {
+        vis_seen = vis_state();
+        vis_save_at = now_ns() + VIS_SAVE_NS;
+    } else if (vis_save_at && now_ns() >= vis_save_at) {
+        app_save_state();
+    }
+}
+
 void app_poll(void)
 {
     poll_theme();
+    poll_vis();
     poll_sound();
     poll_worker();
     poll_library();
@@ -1268,6 +1287,7 @@ int app_timeout(void)
             at = MIN(at, now + (uint64_t)(MAX(A.lyrics.v[next].time - A.st.position, 0) * 1e9));
         if (A.lyrics_moved) at = MIN(at, A.lyrics_moved + FOLLOW_NS);
     }
+    if (vis_save_at) at = MIN(at, vis_save_at);
     int sound = sound_timeout(sound_every());
     if (sound >= 0) at = MIN(at, now + (uint64_t)sound * 1000000);
     if (follows_theme()) at = MIN(at, theme_at);
@@ -1335,6 +1355,8 @@ void app_load_state(void)
             A.vis = (vis_mode)MAX(vis_find(v), 0);
         } else if (!strcmp(l, "visualizer_panel")) {
             A.vis_strip = clamp_int(v, 0, 1);
+        } else if (!strcmp(l, "visualizer_full")) {
+            A.vis_full = clamp_int(v, 0, 1);
         } else if (!strcmp(l, "volume")) {
             A.volume = A.own_volume = clamp_int(v, 0, 100);
         } else if (!strcmp(l, "repeat")) {
@@ -1363,6 +1385,7 @@ void app_load_state(void)
             pos = strtod(v, NULL);
         }
     }
+    vis_seen = vis_state();
     apply_volume();
     player_set_gain_mode(A.gain);
     player_set_eq(&A.eq);
@@ -1394,13 +1417,14 @@ void app_load_state(void)
 
 void app_save_state(void)
 {
+    vis_save_at = 0;
     char *dir = dir_state();
     mkdir_p(dir);
     free(dir);
     buf b = {0};
-    buf_printf(&b, "own_theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvolume=%d\nrepeat=%d\nshuffle=%d\n",
-               theme_current() < 0 ? "shared" : TH.name,
-               vis_name(A.vis), A.vis_strip, A.own_volume, (int)A.repeat, A.shuffle);
+    buf_printf(&b, "own_theme=%s\nvisualizer=%s\nvisualizer_panel=%d\nvisualizer_full=%d\n",
+               theme_current() < 0 ? "shared" : TH.name, vis_name(A.vis), A.vis_strip, A.vis_full);
+    buf_printf(&b, "volume=%d\nrepeat=%d\nshuffle=%d\n", A.own_volume, (int)A.repeat, A.shuffle);
     buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
     buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
     for (int i = 0; i < EQ_BANDS; i++) buf_printf(&b, "%d%c", A.eq.db[i], i + 1 < EQ_BANDS ? ' ' : '\n');

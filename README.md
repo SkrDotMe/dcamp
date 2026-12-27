@@ -25,7 +25,7 @@ source, so there is nothing to install besides the program itself.
   with commands such as `dcamp --next`
 - **Fourteen visualizers:** spectrum, mirrored stereo spectrum, circle, wave, loudness
   history, spectrogram, landscape, notes, stereo field, VU meter, fire, fireworks,
-  stars and rain
+  stars and rain; or none
 - **27 colour themes** with live preview, plus your own
 - **Keyboard and mouse**, Unicode file names, terminals from 24x8 upwards
 - **Light:** about 1-2 % of one CPU core with a visualizer running, none while
@@ -111,8 +111,12 @@ Press `?` in the program for all keys. The most important ones:
 | `z`             | sleep timer                                                 |
 | `M`             | even out loudness by album, by track, or not at all         |
 | `t`             | choose a theme                                              |
-| `v` `f` `b`     | visualizer style, full screen, show or hide the panel       |
+| `v` `f` `b`     | visualizer style, full screen, turn it off or on            |
 | `/` `Esc`       | filter the list, clear the filter                           |
+
+**Without a visualizer** there is more room for the lists. `b` turns it off, also from
+full screen, and brings the same style back; stepping through the styles with `v`
+gets to "off" as well. The style, off and full screen are remembered for the next time.
 
 **In the file browser,** `Enter` opens a folder or plays a file, and
 `Backspace` goes up. `a` adds the file or a whole folder tree to the queue, `i`

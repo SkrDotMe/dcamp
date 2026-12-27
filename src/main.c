@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/signalfd.h>
 #include <unistd.h>
 
@@ -27,7 +28,7 @@ static void usage(FILE *f)
           "Arguments are added to the queue and played.\n"
           "\n"
           "  -t, --theme NAME        colour theme for this and later sessions\n"
-          "  -v, --visualizer NAME   visualizer style\n"
+          "  -v, --visualizer NAME   visualizer style, or off\n"
           "  -f, --fps N             visualizer frames per second, 5 to 60 (default 30)\n"
           "  -c, --color MODE        auto, true, 256, 16 or none\n"
           "  -g, --replaygain MODE   even out loudness by album (default), track or off\n"
@@ -267,6 +268,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < theme_count(); i++) printf("  %s\n", theme_get(i)->name);
             puts("Visualizers:");
             for (int i = 0; i < VIS_COUNT; i++) printf("  %s\n", vis_name((vis_mode)i));
+            puts("  Off");
             puts("Equalizer presets:");
             for (int i = 0; i < eq_preset_count(); i++) printf("  %s\n", eq_preset_name(i));
             return 0;
@@ -334,7 +336,8 @@ int main(int argc, char **argv)
         fprintf(stderr, APP_NAME ": unknown theme '%s' (see --list)\n", theme_name);
         return 2;
     }
-    if (vis && vis_find(vis) < 0) {
+    bool vis_off = vis && !strcasecmp(vis, "off");
+    if (vis && !vis_off && vis_find(vis) < 0) {
         fprintf(stderr, APP_NAME ": unknown visualizer '%s' (see --list)\n", vis);
         return 2;
     }
@@ -365,7 +368,9 @@ int main(int argc, char **argv)
     app_load_state();
     if (!null_output) sound_init();
     if (theme_name) theme_select(theme_choice(theme_name));
-    if (vis) A.vis = (vis_mode)vis_find(vis);
+    if (vis_off) A.vis_full = false;
+    else if (vis) A.vis = (vis_mode)vis_find(vis);
+    if (vis) A.vis_strip = !vis_off;
     if (fps) A.fps = CLAMP(fps, 5, 60);
     if (gain >= 0) player_set_gain_mode(A.gain = (gain_mode)gain);
     if (eq >= 0) {

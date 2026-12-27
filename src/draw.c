@@ -535,7 +535,7 @@ static void draw_last_row(int y, int w)
     } else if (A.toast_until) {
         scr_field(1, y, w - 2, A.toast, (style){A.toast_error ? TH.warn : TH.fg, TH.bg, A.toast_error ? ATTR_BOLD : 0});
     } else if (A.vis_full) {
-        draw_hints(y, w, "v next style|t theme|f back|Space pause|n/p track|\xe2\x86\x90/\xe2\x86\x92 seek|+/- volume|? help");
+        draw_hints(y, w, "v next style|t theme|f back|b off|Space pause|n/p track|\xe2\x86\x90/\xe2\x86\x92 seek|+/- volume|? help");
     } else if (A.focus == FOCUS_QUEUE) {
         draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
     } else if (A.left == LEFT_FILES) {
