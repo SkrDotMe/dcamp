@@ -94,7 +94,7 @@ int theme_init(const char *dir)
 {
     dk_load(&shared);
     count = dk_theme_count();
-    themes = xmalloc(sizeof *themes * (size_t)count);
+    themes = xrealloc(themes, sizeof *themes * (size_t)count); /* may be called again */
     for (int i = 0; i < count; i++) themes[i] = from_dckit(dk_theme_get(i));
     DIR *d = opendir(dir);
     for (struct dirent *e; d && (e = readdir(d));) {
