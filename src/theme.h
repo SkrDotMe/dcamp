@@ -33,6 +33,9 @@ int theme_current(void);
 void theme_select(int i);
 /* The choice in the state file; old: as versions before 1.6 wrote it. */
 void theme_restore(const char *name, bool old);
+/* Takes a new shared theme that another program has saved, if the choice is the
+ * shared one. True if there may be new colours. */
+bool theme_follow(void);
 /* The bits of colour in the shared settings (0, 4, 8, 24), or -1. */
 int theme_color_bits(void);
 /* Makes the choice the shared theme, or tells that it is for dcamp only: then it

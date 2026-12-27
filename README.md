@@ -251,6 +251,8 @@ Press `t` and go through them with the arrow keys:
 - `s` makes it the shared theme of all dc programs.
 - `Esc` brings the old one back.
 
+A new shared theme that is saved in another dc program, such as dcos, is taken at once.
+
 ### Settings shared by the dc programs
 
 This is optional. All dc programs that know the file `~/.config/dc/config` take their

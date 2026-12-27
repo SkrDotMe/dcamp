@@ -18,6 +18,7 @@
 
 #define SLEEP_FADE_NS 30000000000u
 #define FOLLOW_NS 6000000000u /* lyrics follow the music again after scrolling */
+#define THEME_NS 500000000u /* how often a new shared theme is looked for */
 #define AUTO_LENGTH 200       /* tracks in a generated list */
 
 app A;
@@ -1223,8 +1224,21 @@ static void poll_sound(void)
     A.dirty = true;
 }
 
+static uint64_t theme_at;
+
+/* Another dc program, such as dcos around this one, may save a theme for all. */
+static bool follows_theme(void) { return theme_current() < 0 && !input_choosing_theme(); }
+
+static void poll_theme(void)
+{
+    if (!follows_theme() || now_ns() < theme_at) return;
+    theme_at = now_ns() + THEME_NS;
+    if (theme_follow()) A.dirty = true;
+}
+
 void app_poll(void)
 {
+    poll_theme();
     poll_sound();
     poll_worker();
     poll_library();
@@ -1256,6 +1270,7 @@ int app_timeout(void)
     }
     int sound = sound_timeout(sound_every());
     if (sound >= 0) at = MIN(at, now + (uint64_t)sound * 1000000);
+    if (follows_theme()) at = MIN(at, theme_at);
     if (at == UINT64_MAX) return -1;
     return at > now ? (int)MIN((at - now) / 1000000, (uint64_t)3600000) + 1 : 0;
 }

@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DCKIT_VERSION "0.3.0"
+#define DCKIT_VERSION "0.4.0"
 
 /* The roles of the colors in a theme. */
 enum {
@@ -65,6 +65,11 @@ struct dk_config {
 /* Reads the shared settings and the user's themes. Mistakes in them are passed
  * over, because the file may be newer than the program. */
 void dk_load(struct dk_config *c);
+/* 1 if the file of the shared settings is another one than at the last call or
+ * dk_load: another program may have saved a theme. It is cheap enough to be asked
+ * a few times a second. A program whose choice is DK_SHARED then takes
+ * dk_choice_theme(DK_SHARED), but not while its user is choosing a theme. */
+int dk_changed(void);
 void dk_config_path(char *out, size_t size); /* "" if there is no home */
 /* The same for a program's own file, ~/.config/PROGRAM/config. */
 void dk_own_path(char *out, size_t size, const char *program);
@@ -578,6 +583,21 @@ static int dk_by_name(const void *a, const void *b)
 	              ((const struct dk_theme *)b)->name);
 }
 
+int dk_changed(void)
+{
+	static struct stat old;
+	struct stat st;
+	char path[PATH_MAX];
+	int same;
+
+	if (!dk_path(path, sizeof path, "config") || stat(path, &st))
+		memset(&st, 0, sizeof st);
+	same = st.st_dev == old.st_dev && st.st_ino == old.st_ino && st.st_size == old.st_size &&
+	       st.st_mtim.tv_sec == old.st_mtim.tv_sec && st.st_mtim.tv_nsec == old.st_mtim.tv_nsec;
+	old = st;
+	return !same;
+}
+
 void dk_load(struct dk_config *c)
 {
 	char path[PATH_MAX], file[PATH_MAX + 300], v[64];
@@ -586,6 +606,7 @@ void dk_load(struct dk_config *c)
 
 	*c = (struct dk_config){ 0, -1, -1, -1, -1, -1 };
 	dk_nuser = 0;
+	dk_changed(); /* before it is read, so nothing is missed */
 	if (dk_path(path, sizeof path, "themes") && (d = opendir(path))) {
 		while ((e = readdir(d))) {
 			size_t n = strlen(e->d_name);

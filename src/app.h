@@ -186,6 +186,7 @@ void app_load_state(void);
 void app_save_state(void);
 void app_free(void);
 /* Applies finished background work and player events. */
+bool input_choosing_theme(void);
 void app_poll(void);
 /* Milliseconds until app_poll has to run although nothing happens, or -1. */
 int app_timeout(void);

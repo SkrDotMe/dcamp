@@ -288,6 +288,8 @@ static void theme_keep(int i, bool for_all)
 static void theme_chosen(int i) { theme_keep(i, false); }
 static void theme_for_all(int i) { theme_keep(i, true); }
 
+bool input_choosing_theme(void) { return A.modal == MODAL_MENU && A.menu.on_move == theme_preview; }
+
 static void open_theme_menu(void)
 {
     char name[80];

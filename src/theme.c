@@ -161,6 +161,13 @@ void theme_select(int i)
     TH = themes[current < 0 ? dk_choice_theme(current) : current];
 }
 
+bool theme_follow(void)
+{
+    if (current != DK_SHARED || !dk_changed()) return false;
+    theme_select(current);
+    return true;
+}
+
 color color_mix(color a, color b, float t)
 {
     t = CLAMP(t, 0.0f, 1.0f);
