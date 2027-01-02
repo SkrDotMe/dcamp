@@ -282,6 +282,10 @@ void app_play(track *t, double start, bool rekey)
 
 void app_toggle_pause(void)
 {
+    if (A.st.absent) { /* it would go on by itself otherwise */
+        app_set_playing(false);
+        return;
+    }
     if (A.st.state == PLAYER_STOPPED) {
         track *t = A.current;
         if (!t) {
@@ -299,7 +303,7 @@ void app_toggle_pause(void)
 
 void app_set_playing(bool on)
 {
-    if (on == (A.st.state == PLAYER_PLAYING || A.st.busy)) return;
+    if (on == (A.st.state == PLAYER_PLAYING || A.st.busy || A.st.absent)) return;
     if (on) {
         app_toggle_pause();
         return;
@@ -401,6 +405,39 @@ void app_toggle_mute(void)
     A.muted = !A.muted;
     if (A.system_volume) sound_set(A.volume, A.muted);
     apply_volume();
+}
+
+static void set_text(char **dst, const char *src)
+{
+    char *copy = src ? xstrdup(src) : NULL;
+    free(*dst);
+    *dst = copy;
+}
+
+void app_set_output(const char *name, const char *id, bool keep)
+{
+    set_text(&A.output, name);
+    set_text(&A.output_id, name ? id : NULL);
+    if (keep) {
+        set_text(&A.kept_output, A.output);
+        set_text(&A.kept_output_id, A.output_id);
+    }
+    player_set_output(A.output, A.output_id);
+    sound_target(A.output_id);
+    A.dirty = true;
+}
+
+/* The chosen output has come back under another id. */
+static void follow_output(void)
+{
+    char id[256];
+    A.outputs_seen = A.st.outputs;
+    player_get_output(id, sizeof id);
+    if (!A.output || !*id || (A.output_id && !strcmp(A.output_id, id))) return;
+    bool kept = A.kept_output && !strcmp(A.kept_output, A.output);
+    set_text(&A.output_id, id);
+    if (kept) set_text(&A.kept_output_id, id);
+    sound_target(id);
 }
 
 void app_set_shuffle(bool on)
@@ -793,6 +830,13 @@ void app_play_folder(int from)
 
 /* ----------------------------------------------------------- playlists --- */
 
+static char *lists_dir(void)
+{
+    char *data = dir_data(), *p = path_join(data, "playlists");
+    free(data);
+    return p;
+}
+
 void app_list_name(const char *path, char *out, size_t n)
 {
     const char *b = path_base(path), *e = path_ext(b);
@@ -868,6 +912,7 @@ void app_list_renamed(const char *from, const char *to)
 
 void app_close_edit(void)
 {
+    A.auto_play = false;
     if (A.edit_unsaved) save_open_list();
     A.edit_unsaved = false;
     unsigned version = A.edit.version;
@@ -1266,6 +1311,73 @@ void app_play_auto(auto_list a, int from)
     tl_free(&t);
 }
 
+static int by_name(const void *a, const void *b)
+{
+    return natural_cmp(*(char *const *)a, *(char *const *)b);
+}
+
+char *app_find_list(const char *text, strlist *names, bool *several)
+{
+    char *dir = lists_dir(), *found = NULL;
+    strlist files = {0};
+    *several = false;
+    strlist_free(names);
+    if (playlist_is_name(text)) {
+        found = path_join(dir, text);
+        if (access(found, F_OK)) {
+            free(found);
+            found = path_normalize(text, NULL);
+            if (access(found, F_OK)) {
+                free(found);
+                found = NULL;
+            }
+        }
+    }
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));)
+        if (e->d_name[0] != '.' && playlist_is_name(e->d_name)) strlist_push(&files, xstrdup(e->d_name));
+    if (d) closedir(d);
+    if (files.n) qsort(files.v, files.n, sizeof *files.v, by_name);
+    for (size_t i = 0; i < files.n; i++) {
+        char name[256];
+        app_list_name(files.v[i], name, sizeof name);
+        strlist_push(names, xstrdup(name));
+    }
+    for (auto_list a = AUTO_NONE + 1; a < AUTO_COUNT; a++) strlist_push(names, xstrdup(app_auto_name(a)));
+    if (!found) {
+        int i = find_name(names, text);
+        *several = i == -2;
+        if (i >= 0) found = (size_t)i < files.n ? path_join(dir, files.v[i]) : xstrdup(names->v[i]);
+    }
+    strlist_free(&files);
+    free(dir);
+    return found;
+}
+
+void app_show_list(const char *list, bool play)
+{
+    app_reload_lists(*list == '/' ? path_base(list) : list);
+    if (*list == '/') {
+        if (!A.edit_path || strcmp(A.edit_path, list)) app_edit_playlist(list);
+        if (!A.edit_path || strcmp(A.edit_path, list)) return;
+        A.list_shown = true;
+        if (play) app_load_playlist(list, 0);
+    } else {
+        entry e = {.name = (char *)list, .type = ENTRY_AUTO};
+        auto_list a = app_auto_find(&e);
+        if (!a) return;
+        app_open_auto(a);
+        /* At the start the library has not been read yet. */
+        A.auto_play = play && a == AUTO_RECENT && !A.edit.n && A.library;
+        if (play && !A.auto_play) app_play_auto(a, 0);
+    }
+    if (!play) A.vis_full = false;
+    A.left = LEFT_PLAYLISTS;
+    A.focus = FOCUS_RIGHT;
+    app_sync_views();
+    A.dirty = true;
+}
+
 static void like_all(const tracklist *l, bool on)
 {
     for (int i = 0; i < l->n; i++) {
@@ -1293,7 +1405,12 @@ void app_unlike(const tracklist *l)
 
 static void poll_auto(void)
 {
-    if (A.auto_stale && A.edit_auto && !tl_marked(&A.edit)) refresh_auto(true);
+    size_t done, total;
+    if (!A.auto_stale || !A.edit_auto || tl_marked(&A.edit)) return;
+    refresh_auto(true);
+    if (!A.auto_play || (!A.edit.n && library_progress(&done, &total))) return;
+    A.auto_play = false;
+    if (A.st.state == PLAYER_STOPPED && !A.st.busy) app_play_auto(A.edit_auto, 0);
 }
 
 /* -------------------------------------------------------------- lyrics --- */
@@ -1389,6 +1506,15 @@ static void poll_worker(void)
             A.dirty = true;
             continue;
         }
+        if (r->type == RESULT_OUTPUTS) {
+            output_list_free(&A.outputs);
+            A.outputs = r->outputs;
+            r->outputs = (output_list){0};
+            A.toast_until = 0;
+            A.dirty = true;
+            if (A.modal == MODAL_NONE) input_choose_output();
+            continue;
+        }
         if (r->type == RESULT_LYRICS) {
             if (r->t->id != A.lyrics_id) continue; /* the track has changed since */
             replace_lyrics(&r->lyrics);
@@ -1469,7 +1595,7 @@ static void poll_player(void)
         }
     }
     player_state before = A.st.state;
-    bool waiting = A.st.waiting;
+    bool waiting = A.st.waiting, absent = A.st.absent;
     char song[sizeof A.st.title];
     memcpy(song, A.st.title, sizeof song);
     player_get_status(&A.st);
@@ -1477,6 +1603,13 @@ static void poll_player(void)
     if (strcmp(song, A.st.title)) {
         A.tags_version++;
         A.dirty = true;
+    }
+    if (A.st.outputs != A.outputs_seen) follow_output();
+    if (A.st.absent != absent && A.output) {
+        A.dirty = true;
+        if (A.st.absent) toast("%s is not connected. The music goes on when it is; D chooses another output", A.output);
+        else if (A.st.state == PLAYER_PLAYING) toast("Playing through %s", A.output);
+        sound_again();
     }
     count_play(before);
     name_station();
@@ -1517,7 +1650,14 @@ static void poll_sound(void)
     int volume;
     bool muted;
     sound_poll(sound_every());
-    if (!sound_get(&volume, &muted)) return;
+    if (!sound_get(&volume, &muted)) {
+        if (A.system_volume && sound_lost()) { /* the output that was chosen last does not tell it */
+            A.system_volume = A.muted = false;
+            A.volume = A.own_volume;
+            apply_volume();
+        }
+        return;
+    }
     if (A.system_volume && volume == A.volume && muted == A.muted) return;
     A.volume = volume;
     A.muted = muted;
@@ -1609,9 +1749,7 @@ static char *state_path(const char *name)
 
 void app_init(void)
 {
-    char *data = dir_data();
-    A.list_dir = path_join(data, "playlists");
-    free(data);
+    A.list_dir = lists_dir();
     A.vis_strip = true;
     A.volume = A.own_volume = 70;
     A.fps = 30;
@@ -1643,6 +1781,16 @@ void app_load_state(void)
 {
     char *path = state_path("state"), *text = read_file(path, 1 << 20, NULL), *save;
     char *dir = NULL, *library = NULL;
+    bool fresh = false; /* a player with a name starts with the settings of the ordinary one */
+    if (*player_name()) {
+        char *base = dir_state_of(""), *file = path_join(base, "state"), *theirs = read_file(file, 1 << 20, NULL);
+        const char *at = !theirs ? NULL : !strncmp(theirs, "library=", 8) ? theirs - 1 : strstr(theirs, "\nlibrary=");
+        if (at && at[9] == '/') A.shared_library = xstrndup(at + 9, strcspn(at + 9, "\n"));
+        fresh = !text;
+        if (fresh) text = theirs;
+        else free(theirs);
+        free(base), free(file);
+    }
     int index = -1;
     double pos = 0;
     free(path);
@@ -1650,6 +1798,7 @@ void app_load_state(void)
         char *v = strchr(l, '=');
         if (!v) continue;
         *v++ = 0;
+        if (fresh && (!strcmp(l, "output") || !strcmp(l, "output_id") || !strcmp(l, "track"))) continue;
         if (!strcmp(l, "theme")) {
             theme_restore(v, true);
         } else if (!strcmp(l, "own_theme")) {
@@ -1682,6 +1831,10 @@ void app_load_state(void)
             load_bands(v);
         } else if (!strcmp(l, "crossfade")) {
             A.crossfade = clamp_int(v, 0, MAX_CROSSFADE);
+        } else if (!strcmp(l, "output")) {
+            set_text(&A.kept_output, *v ? v : NULL);
+        } else if (!strcmp(l, "output_id")) {
+            set_text(&A.kept_output_id, *v ? v : NULL);
         } else if (!strcmp(l, "library")) {
             library = v;
         } else if (!strcmp(l, "directory")) {
@@ -1716,6 +1869,7 @@ void app_load_state(void)
     char *music = dir_music();
     if (dir && path_is_dir(dir)) app_open_dir(dir, NULL);
     if (!A.dir) app_open_dir(music ? music : home && path_is_dir(home) ? home : "/", NULL);
+    if (!library) library = A.shared_library;
     A.library = library && *library == '/' ? xstrdup(library) : music ? xstrdup(music) : NULL;
     free(music);
     free(text);
@@ -1726,6 +1880,7 @@ void app_save_state(void)
 {
     vis_save_at = 0;
     if (A.edit_unsaved) save_open_list();
+    if (A.guest) return;
     char *dir = dir_state();
     mkdir_p(dir);
     free(dir);
@@ -1737,7 +1892,10 @@ void app_save_state(void)
     buf_printf(&b, "file_names=%d\nalbum_headings=%d\n", A.file_names, A.headings);
     buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
     for (int i = 0; i < EQ_BANDS; i++) buf_printf(&b, "%d%c", A.eq.db[i], i + 1 < EQ_BANDS ? ' ' : '\n');
-    if (A.library && !strchr(A.library, '\n')) buf_printf(&b, "library=%s\n", A.library);
+    if (A.kept_output && !strchr(A.kept_output, '\n'))
+        buf_printf(&b, "output=%s\noutput_id=%s\n", A.kept_output, A.kept_output_id ? A.kept_output_id : "");
+    bool shared = A.library && A.shared_library && !strcmp(A.library, A.shared_library);
+    if (A.library && !shared && !strchr(A.library, '\n')) buf_printf(&b, "library=%s\n", A.library);
     if (A.dir && !strchr(A.dir, '\n')) buf_printf(&b, "directory=%s\n", A.dir);
     int at = tl_index(&A.queue, A.current);
     if (at >= 0)
@@ -1769,6 +1927,7 @@ void app_free(void)
     entries_clear(&A.groups);
     tl_free(&A.songs);
     free(target_paths.slot);
+    free(A.shared_library);
     free(A.lib_artist);
     free(A.lib_album);
     free(A.files.v);
@@ -1785,6 +1944,9 @@ void app_free(void)
     free(A.lyrics_view.map);
     lyrics_free(&A.lyrics);
     stats_free();
+    free(A.output), free(A.output_id);
+    free(A.kept_output), free(A.kept_output_id);
+    output_list_free(&A.outputs);
     free(A.library);
     free(A.dir);
     free(A.list_dir);

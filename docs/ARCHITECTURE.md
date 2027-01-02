@@ -29,6 +29,8 @@ same global CRC table. All threads write identical values, so it is harmless.
 | `theme.c`           | built-in and user themes, colour interpolation                     |
 | `vis.c`, `fft.c`    | visualizers and the spectrum analysis behind them                  |
 | `player.c`          | ring buffer, decoder thread, sound device                          |
+| `output.c`          | the outputs of the system, and finding one by its name             |
+| `sound.c`           | volume of the output in use, through `wpctl` or `pactl`            |
 | `eq.c`              | equalizer: presets, filter design and processing                   |
 | `decoder.c`         | one interface over the bundled decoders                            |
 | `stream.c`          | radio stations: HTTP, TLS, redirects, playlists, song titles       |
@@ -67,6 +69,45 @@ is the counter modulo the size.
   leaves untouched for 2^15 frames. The callback therefore does no extra work.
   The position is interpolated between callbacks and corrected for the output
   latency, which keeps picture and sound together.
+
+## Several players
+
+Every player is a process of its own, so one that fails does not silence the others.
+`--name` decides where it keeps its state (`players/NAME` in the state folder) and its
+control socket (`dcamp-NAME.sock`, without a name `dcamp.sock`). A lock beside the socket
+prevents two players with the same name. A second one without a name is a guest: it plays,
+but has no socket and saves no settings.
+
+- **Finding them:** `remote_names` tries every socket in the folder. There is no list
+  that could be out of date after a crash.
+- **The selected one** is a name in the file `dcamp.selected` beside the sockets. The
+  command `select` writes it, and `selected=` in the status tells it to other programs.
+  If that player is gone, the one without a name follows, and then the first by name.
+- **A new player with a name** starts with the settings of the ordinary one, except for
+  its queue and output. The library folder follows that of the ordinary one until another
+  is chosen.
+- **The history file** may be written by a guest too. Since a line replaces all that was
+  known of a file, `stats.c` reads the lines that are new before it adds one.
+
+## Chosen output
+
+A chosen output is kept as a name and an id. The id decides first; the name finds
+headphones that come back under another id. Before the device is opened, the decoder
+thread asks for the current outputs over a new connection, because an old one may belong
+to a sound server that is gone.
+
+- **Nothing plays elsewhere:** miniaudio opens a stream for a given output with
+  `PA_STREAM_DONT_MOVE`, so the sound server ends the stream when the output goes, and
+  does not move it to the speakers.
+- **Noticing it:** the server says nothing that miniaudio passes on, but the callback is
+  no longer called. While a chosen output plays, the decoder thread wakes up twice a
+  second and looks at the outputs again if the callback has been quiet for a second. If
+  the output is there but stays quiet for three seconds, the device is opened again.
+- **Waiting:** the player goes to the paused state with `resume` set and looks for the
+  output every two seconds. Any pause, stop or new track of the user clears `resume`.
+  Without it nothing is looked for until somebody presses play.
+- **The menu** gets its list from the worker thread, so a slow sound server does not stop
+  the interface.
 
 ## Radio stations
 

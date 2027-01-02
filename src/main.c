@@ -15,6 +15,7 @@
 #include "app.h"
 #include "decoder.h"
 #include "mpris.h"
+#include "output.h"
 #include "remote.h"
 #include "sound.h"
 #include "tags.h"
@@ -35,13 +36,21 @@ static void usage(FILE *f)
           "  -e, --equalizer NAME    equalizer preset, or off\n"
           "      --crossfade SECS    overlap tracks by up to 12 seconds, 0 turns it off\n"
           "      --library DIR       music folder for the search, remembered\n"
+          "      --dev NAME          play through these speakers or headphones this time,\n"
+          "                          for example \"WH-1000XM4\"; a part of the name is enough\n"
+          "      --list-devices      list what --dev can choose\n"
+          "      --playlist NAME     open a playlist; a part of the name is enough\n"
+          "      --play              start playing at once: that playlist, or the queue\n"
+          "      --name NAME         a player of its own with this name, beside others;\n"
+          "                          it keeps its own queue, output and settings\n"
           "  -n, --null-output       play silently, without a sound device\n"
           "  -l, --list              list themes, visualizers and equalizer presets\n"
           "  -p, --probe FILE ...    print information about files and test decoding\n"
           "  -h, --help              show this help\n"
           "  -V, --version           show the version\n"
           "\n"
-          "Control of the player that is already running:\n"
+          "Control of the player that is already running, where --playlist works too. Of\n"
+          "several it is the selected one, or that of --name, or with --all every one:\n"
           "\n"
           "      --play, --pause, --toggle, --stop, --next, --prev, --quit\n"
           "      --seek [+|-]TIME    go to a time or jump, such as 1:30, +10 or -5\n"
@@ -49,6 +58,8 @@ static void usage(FILE *f)
           "      --sleep MINUTES     fade out and pause then; also \"track\" or \"off\"\n"
           "      --add FILE ...      add files, folders, playlists or stations to its queue\n"
           "      --status            print what is playing, one key=value per line\n"
+          "      --select            make this player the selected one\n"
+          "      --players           list the players, * marks the selected one\n"
           "\n"
           "Press ? inside the program for all keys.\n",
           f);
@@ -109,6 +120,64 @@ static int probe(char **files, int n)
         tags_free(&t);
     }
     return failed;
+}
+
+static void print_outputs(FILE *f, const output_list *l)
+{
+    int w = 0;
+    for (int i = 0; i < l->n; i++) w = MAX(w, str_width(l->v[i].name));
+    for (int i = 0; i < l->n; i++) {
+        const output_info *o = &l->v[i];
+        fprintf(f, "%c %s%*s  %s\n", o->is_default ? '*' : ' ', o->name, w - str_width(o->name), "", o->id);
+    }
+}
+
+static int list_outputs(void)
+{
+    output_list l;
+    bool ok = output_read(&l, false) && l.n;
+    if (ok) {
+        printf("Outputs of %s, * is the default:\n", l.backend);
+        print_outputs(stdout, &l);
+    } else {
+        fputs(APP_NAME ": no audio output found (PulseAudio/PipeWire, ALSA or JACK)\n", stderr);
+    }
+    output_list_free(&l);
+    return ok ? 0 : 1;
+}
+
+/* Copies the output that --dev means. If that is not clear, tells what there is. */
+static bool choose_output(const char *text, output_info *chosen)
+{
+    output_list l;
+    bool ok = output_read(&l, false) && l.n;
+    int i = ok ? output_find(&l, text) : -1;
+    if (i >= 0) {
+        *chosen = l.v[i];
+    } else if (!ok) {
+        fputs(APP_NAME ": no audio output found (PulseAudio/PipeWire, ALSA or JACK)\n", stderr);
+    } else {
+        fprintf(stderr, i == -2 ? APP_NAME ": '%s' can mean several outputs:\n"
+                                : APP_NAME ": '%s' is not connected. These are:\n", text);
+        print_outputs(stderr, &l);
+    }
+    output_list_free(&l);
+    return i >= 0;
+}
+
+/* The playlist that --playlist means. If that is not clear, tells what there is. */
+static char *choose_list(const char *text)
+{
+    strlist names = {0};
+    bool several;
+    char *list = app_find_list(text, &names, &several);
+    if (!list) {
+        fprintf(stderr, several ? APP_NAME ": '%s' can mean several playlists:\n"
+                                : APP_NAME ": there is no playlist '%s'. These are:\n", text);
+        for (size_t i = 0; i < names.n; i++) fprintf(stderr, "  %s\n", names.v[i]);
+    }
+    strlist_free(&names);
+    return list;
 }
 
 static void drain(int fd)
@@ -203,14 +272,15 @@ static void run(int sig_fd)
     }
 }
 
-/* Options without a short form. Those from OPT_PLAY on address a player that
- * is already running. */
+/* Options without a short form. Those from OPT_PLAY to OPT_SELECT address a player
+ * that is already running; OPT_PLAY starts one if there is none. */
 enum {
     OPT_LIBRARY = 256, OPT_CROSSFADE, OPT_PLAY, OPT_PAUSE, OPT_TOGGLE, OPT_STOP, OPT_NEXT, OPT_PREV, OPT_QUIT, OPT_SEEK,
-    OPT_VOLUME, OPT_STATUS, OPT_SLEEP, OPT_ADD,
+    OPT_VOLUME, OPT_STATUS, OPT_SLEEP, OPT_ADD, OPT_SELECT,
+    OPT_DEV = 300, OPT_LIST_DEVICES, OPT_PLAYLIST, OPT_NAME, OPT_ALL, OPT_PLAYERS,
 };
-static const char *const remote_names[] = {"play", "pause", "toggle", "stop",   "next",  "previous",
-                                           "quit", "seek",  "volume", "status", "sleep", "add"};
+static const char *const command_names[] = {"play", "pause", "toggle", "stop",   "next",  "previous",
+                                           "quit", "seek",  "volume", "status", "sleep", "add", "select"};
 
 int main(int argc, char **argv)
 {
@@ -228,14 +298,18 @@ int main(int argc, char **argv)
         {"volume", required_argument, 0, OPT_VOLUME}, {"status", no_argument, 0, OPT_STATUS},
         {"add", no_argument, 0, OPT_ADD},     {"sleep", required_argument, 0, OPT_SLEEP},
         {"equalizer", required_argument, 0, 'e'}, {"crossfade", required_argument, 0, OPT_CROSSFADE},
+        {"dev", required_argument, 0, OPT_DEV}, {"list-devices", no_argument, 0, OPT_LIST_DEVICES},
+        {"playlist", required_argument, 0, OPT_PLAYLIST}, {"name", required_argument, 0, OPT_NAME},
+        {"all", no_argument, 0, OPT_ALL},     {"players", no_argument, 0, OPT_PLAYERS},
+        {"select", no_argument, 0, OPT_SELECT},
         {0, 0, 0, 0},
     };
     setlocale(LC_CTYPE, "");
     signal(SIGPIPE, SIG_IGN);
-    const char *theme_name = NULL, *vis = NULL, *library = NULL;
+    const char *theme_name = NULL, *vis = NULL, *library = NULL, *dev = NULL, *playlist = NULL, *name = NULL;
     int fps = 0, gain = -1, eq = -1, crossfade = -1; /* eq: the number of presets means off */
-    bool null_output = false, add = false;
-    strlist commands = {0};
+    bool null_output = false, add = false, play = false, control = false, all = false;
+    static strlist commands;
     color_mode colors = term_detect_colors();
 
     char *config = dir_config(), *themes = path_join(config, "themes");
@@ -301,19 +375,69 @@ int main(int argc, char **argv)
             break;
         }
         case OPT_LIBRARY: library = optarg; break;
+        case OPT_DEV: dev = optarg; break;
+        case OPT_LIST_DEVICES: return list_outputs();
+        case OPT_PLAYLIST: playlist = optarg; break;
+        case OPT_NAME: name = optarg; break;
+        case OPT_ALL: all = true; break;
+        case OPT_PLAYERS: return remote_list();
+        case OPT_PLAY: play = true; strlist_push(&commands, xstrdup("play")); break;
         case OPT_ADD: add = true; break;
         case OPT_SEEK:
         case OPT_SLEEP:
-        case OPT_VOLUME: strlist_push(&commands, xasprintf("%s %s", remote_names[c - OPT_PLAY], optarg)); break;
+        case OPT_VOLUME:
+            control = true;
+            strlist_push(&commands, xasprintf("%s %s", command_names[c - OPT_PLAY], optarg));
+            break;
         default:
             if (c < OPT_PLAY) {
                 usage(stderr);
                 return 2;
             }
-            strlist_push(&commands, xstrdup(remote_names[c - OPT_PLAY]));
+            control = true;
+            strlist_push(&commands, xstrdup(command_names[c - OPT_PLAY]));
             break;
         }
     }
+    if (name && all) {
+        fputs(APP_NAME ": --name and --all do not go together\n", stderr);
+        return 2;
+    }
+    if (name && strcasecmp(name, APP_NAME)) { /* that is the one without a name */
+        if (!player_name_ok(name)) {
+            fprintf(stderr, APP_NAME ": not a name of up to %d characters without slashes: %s\n", MAX_PLAYER_NAME, name);
+            return 2;
+        }
+        char *known = remote_known_name(name);
+        player_rename(known);
+        free(known);
+    }
+    static char *list;
+    if (playlist) {
+        if (optind < argc) {
+            fputs(APP_NAME ": --playlist takes one name and no files; quote a name with spaces\n", stderr);
+            return 2;
+        }
+        if (!(list = choose_list(playlist))) return 1;
+        /* Opened first, and "play" means this list. */
+        strlist whole = {0};
+        strlist_push(&whole, xasprintf("%s %s", play ? "play-list" : "open-list", list));
+        for (size_t i = 0; i < commands.n; i++)
+            if (strcmp(commands.v[i], "play")) strlist_push(&whole, xstrdup(commands.v[i]));
+        strlist_free(&commands);
+        commands = whole;
+    }
+    /* These two alone start the player unless there is one. */
+    bool maybe_start = (play || playlist) && !add && !control, running = false;
+    strlist targets = {0};
+    if (all) {
+        remote_names(&targets);
+    } else if (add || commands.n || name) {
+        /* An output is for a player that is to be started. */
+        strlist_push(&targets, name || (maybe_start && (dev || null_output)) ? xstrdup(player_name()) : remote_pick());
+        running = remote_running(targets.v[0]);
+    }
+    if (maybe_start && !all && !running && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) strlist_free(&commands);
     if (add || commands.n) {
         if (add != (optind < argc)) {
             fputs(add ? APP_NAME ": --add needs files\n" : APP_NAME ": files need --add here\n", stderr);
@@ -324,9 +448,34 @@ int main(int argc, char **argv)
             strlist_push(&commands, xasprintf("add %s", path));
             free(path);
         }
-        int code = remote_send(&commands);
+        int code = !targets.n;
+        if (!targets.n) {
+            fputs(APP_NAME " is not running\n", stderr);
+        } else if (maybe_start && running && (dev || null_output)) {
+            fprintf(stderr, name ? "%s is already running. Press D there to choose another output.\n"
+                                 : "%s is already running. Give this one a name of its own: " APP_NAME " --name NAME ...\n",
+                    player_title());
+            code = 1;
+        } else {
+            for (size_t i = 0; i < targets.n; i++) {
+                for (size_t k = 0; i && k < commands.n; k++)
+                    if (!strcmp(commands.v[k], "status")) puts("");
+                code |= remote_send(targets.v[i], &commands);
+            }
+        }
         strlist_free(&commands);
+        strlist_free(&targets);
+        free(list);
         return code;
+    }
+    strlist_free(&targets);
+    if (all) {
+        fputs(APP_NAME ": --all needs a command such as --pause\n", stderr);
+        return 2;
+    }
+    if (name && running) {
+        fprintf(stderr, "%s is already running\n", player_title());
+        return 1;
     }
     if (library && !path_is_dir(library)) {
         fprintf(stderr, APP_NAME ": not a folder: %s\n", library);
@@ -341,6 +490,12 @@ int main(int argc, char **argv)
         fprintf(stderr, APP_NAME ": unknown visualizer '%s' (see --list)\n", vis);
         return 2;
     }
+    if (dev && null_output) {
+        fputs(APP_NAME ": --dev and --null-output do not go together\n", stderr);
+        return 2;
+    }
+    static output_info chosen;
+    if (dev && !choose_output(dev, &chosen)) return 1;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fputs(APP_NAME ": standard input and output must be a terminal\n", stderr);
         return 1;
@@ -356,7 +511,11 @@ int main(int argc, char **argv)
     pthread_sigmask(SIG_BLOCK, &set, NULL);
     int sig_fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
 
-    remote_init(); /* changes the umask for a moment, so before any thread */
+    A.guest = !remote_init(); /* changes the umask for a moment, so before any thread */
+    if (A.guest && name) {
+        fprintf(stderr, "%s is already running\n", player_title());
+        return 1;
+    }
     app_init();
     worker_init();
     library_init();
@@ -366,6 +525,10 @@ int main(int argc, char **argv)
         return 1;
     }
     app_load_state();
+    A.null_output = null_output;
+    if (A.guest) toast("dcamp is running already, so this one remembers nothing. With --name it would");
+    if (dev) app_set_output(chosen.name, chosen.id, *player_name() != 0);
+    else if (A.kept_output && !null_output) app_set_output(A.kept_output, A.kept_output_id, false);
     if (!null_output) sound_init();
     if (theme_name) theme_select(theme_choice(theme_name));
     if (vis_off) A.vis_full = false;
@@ -390,9 +553,17 @@ int main(int argc, char **argv)
         for (int i = optind; i < argc; i++) strlist_push(&l, argument_path(argv[i]));
         A.focus = FOCUS_RIGHT;
         app_add_paths(l, ADD_PLAY);
+    } else if (list) {
+        app_show_list(list, play);
+    } else if (play) {
+        app_sync_views();
+        app_set_playing(true);
     }
+    free(list);
 
-    if (!term_open(colors, APP_NAME)) {
+    char title[MAX_PLAYER_NAME + 20];
+    snprintf(title, sizeof title, *player_name() ? APP_NAME ": %s" : APP_NAME "%s", player_name());
+    if (!term_open(colors, title)) {
         fputs(APP_NAME ": cannot set up the terminal\n", stderr);
         return 1;
     }

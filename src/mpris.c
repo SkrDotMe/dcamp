@@ -245,7 +245,11 @@ static bool put_property(buf *b, const char *iface, const char *name)
     if (!strcmp(iface, ROOT_IFACE)) {
         if (IS("CanQuit")) put_flag(b, true);
         else if (IS("CanRaise") || IS("HasTrackList")) put_flag(b, false);
-        else if (IS("Identity")) put_text(b, APP_NAME);
+        else if (IS("Identity")) {
+            char who[MAX_PLAYER_NAME + 20];
+            snprintf(who, sizeof who, *player_name() ? APP_NAME " (%s)" : APP_NAME "%s", player_name());
+            put_text(b, who);
+        }
         else if (IS("SupportedUriSchemes")) put_list(b, schemes, LEN(schemes));
         else if (IS("SupportedMimeTypes")) put_list(b, types, LEN(types));
         else return false;
@@ -492,7 +496,16 @@ void mpris_init(void)
     dbus_header hello = {.type = DBUS_CALL, .destination = BUS, .path = "/org/freedesktop/DBus", .interface = BUS,
                          .member = "Hello"};
     post(hello, NULL);
-    request_name(ROOT_IFACE "." APP_NAME);
+    /* playerctl -p dcamp.Anna; other names cannot be a part of this one. */
+    const char *name = player_name();
+    bool plain = *name && !(*name >= '0' && *name <= '9');
+    for (const char *c = name; *c; c++)
+        plain &= (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_';
+    char full[128];
+    if (plain) snprintf(full, sizeof full, ROOT_IFACE "." APP_NAME ".%s", name);
+    else if (*name) snprintf(full, sizeof full, ROOT_IFACE "." APP_NAME ".instance%d", (int)getpid());
+    else snprintf(full, sizeof full, ROOT_IFACE "." APP_NAME);
+    request_name(full);
     flush_out();
 }
 

@@ -16,6 +16,7 @@ const help_line help_lines[] = {
     {"M", "even out loudness: by album, by track, off"},
     {"e  E", "equalizer with presets, turn it on or off"},
     {"X", "crossfade between tracks; albums stay gapless"},
+    {"D", "choose the speakers or headphones to play through"},
     {"z", "sleep timer: fade out and pause after a while"},
     {"s  r  0", "shuffle, repeat (off, all, one), stop"},
     {NULL, "View"},
@@ -311,6 +312,46 @@ static void open_theme_menu(void)
     A.menu.on_all = theme_for_all;
     A.menu.saved = theme_current();
     A.menu.cur = A.menu.saved + 1;
+}
+
+/* The first row is the default, then come the outputs. The last one may be the
+ * chosen one that is not connected. */
+static void output_chosen(int i)
+{
+    if (i > A.outputs.n) return;
+    const output_info *o = i ? &A.outputs.v[i - 1] : NULL;
+    app_set_output(o ? o->name : NULL, o ? o->id : NULL, true);
+    toast("Playing through %s", o ? o->name : "the default output of the system");
+}
+
+void input_choose_output(void)
+{
+    const output_list *l = &A.outputs;
+    const char *usual = NULL;
+    char text[600];
+    if (!l->n) {
+        toast_error("No outputs were found");
+        return;
+    }
+    for (int i = 0; i < l->n; i++)
+        if (l->v[i].is_default) usual = l->v[i].name;
+    open_menu("Play through", output_chosen);
+    snprintf(text, sizeof text, "Default of the system%s%s%s", usual ? " (" : "", usual ? usual : "", usual ? ")" : "");
+    menu_add(text);
+    for (int i = 0; i < l->n; i++) {
+        bool twice = false;
+        for (int k = 0; k < l->n; k++) twice |= k != i && !strcmp(l->v[k].name, l->v[i].name);
+        snprintf(text, sizeof text, "%s%s%s", l->v[i].name, twice ? "  " : "", twice ? l->v[i].id : "");
+        menu_add(text);
+    }
+    if (!A.output) return;
+    int at = output_again(l, A.output, A.output_id ? A.output_id : "");
+    if (at < 0) {
+        snprintf(text, sizeof text, "%s (not connected)", A.output);
+        menu_add(text);
+        at = l->n;
+    }
+    A.menu.cur = at + 1;
 }
 
 static void sort_selected(int i)
@@ -966,6 +1007,14 @@ static bool global_key(const event *ev)
         toast("Equalizer: %s", A.eq.on ? "on" : "off");
         break;
     case 'X': open_crossfade_menu(); break;
+    case 'D':
+        if (A.null_output) {
+            toast("There is no output to choose, because dcamp was started without sound");
+            break;
+        }
+        toast("Looking for outputs ...");
+        worker_list_outputs();
+        break;
     case 'z': open_sleep_menu(); break;
     case '*': toggle_favourite(); break;
     case 'v': set_vis(1); break;

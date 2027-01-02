@@ -35,6 +35,8 @@ typedef struct {
     bool waiting;      /* connecting to a station, or it sends too slowly */
     char station[128]; /* as it calls itself, "" if unknown */
     char title[256];   /* the song that is audible now, "" if unknown */
+    bool absent;       /* paused, and goes on once the chosen output is there */
+    unsigned outputs;  /* counts changes of player_get_output */
 } player_status;
 
 /* null_output discards the audio in real time (no sound card needed). */
@@ -64,6 +66,14 @@ void player_set_eq(const eq_settings *s);
 void player_set_crossfade(int seconds);
 
 void player_get_status(player_status *st);
+
+/* Where the sound goes: one of output.h, or NULL for the default output of the
+ * system. The sound never moves from a chosen output to another one. Playback
+ * pauses while it is not there, and goes on when it comes back. */
+void player_set_output(const char *name, const char *id);
+/* The id of the chosen output, which can change when it comes back. */
+void player_get_output(char *id, size_t n);
+
 /* Takes one error from the queue. *id is 0 if it concerns the device. */
 bool player_take_error(uint32_t *id, char *msg, size_t n);
 /* Copies the most recently heard frames (interleaved stereo); silence when

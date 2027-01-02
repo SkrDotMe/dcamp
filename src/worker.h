@@ -1,14 +1,15 @@
-/* A background thread for slow file work: walking directories, reading tags,
- * counting tracks and finding lyrics. Requests and results are exchanged with the UI thread
- * only. */
+/* A background thread for slow work: walking directories, reading tags,
+ * counting tracks, finding lyrics and asking the sound server for its outputs.
+ * Requests and results are exchanged with the UI thread only. */
 #ifndef WORKER_H
 #define WORKER_H
 
 #include "lyrics.h"
+#include "output.h"
 #include "playlist.h"
 #include "tags.h"
 
-typedef enum { RESULT_TAGS, RESULT_FILES, RESULT_LYRICS, RESULT_COUNT } result_type;
+typedef enum { RESULT_TAGS, RESULT_FILES, RESULT_LYRICS, RESULT_COUNT, RESULT_OUTPUTS } result_type;
 
 typedef struct result {
     struct result *next;
@@ -21,6 +22,7 @@ typedef struct result {
     unsigned version; /* RESULT_COUNT: passed through */
     int count;
     bool more; /* there was no time to count all */
+    output_list outputs;
 } result;
 
 void worker_init(void);
@@ -29,6 +31,7 @@ int worker_event_fd(void);
 /* Queues reading of the tags unless it has been done already. */
 void worker_scan(track *t);
 void worker_find_lyrics(track *t);
+void worker_list_outputs(void);
 /* Collects all audio files below the given paths (takes ownership). */
 void worker_walk(strlist paths, int tag);
 /* Counts the audio files below a folder when there is nothing else to do. */

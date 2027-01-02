@@ -27,9 +27,23 @@ static const char set_script[] =
     "[ -z \"$1\" ] || wpctl set-volume @DEFAULT_AUDIO_SINK@ \"$1\" || pactl set-sink-volume @DEFAULT_SINK@ \"$2\";"
     "[ -z \"$3\" ] || wpctl set-mute @DEFAULT_AUDIO_SINK@ \"$3\" || pactl set-sink-mute @DEFAULT_SINK@ \"$3\"";
 
+/* The same for the chosen output $4. wpctl only takes numbers, which it lists
+ * beside the names, as in " *   46. alsa_output.usb [vol: 0.40]". */
+#define NUMBER                                                                       \
+    "n() { wpctl status -n | T=\"$1\" awk '{ for (i = 1; i < NF; i++)"               \
+    " if ($(i + 1) == ENVIRON[\"T\"] && $i ~ /^[0-9]+\\.$/) { print $i + 0; exit } }'; };"
+static const char get_chosen[] =
+    "LC_ALL=C; export LC_ALL;" NUMBER
+    " { pactl get-sink-volume \"$4\" && pactl get-sink-mute \"$4\"; } || wpctl get-volume \"$(n \"$4\")\"";
+static const char set_chosen[] =
+    NUMBER "[ -z \"$1\" ] || pactl set-sink-volume \"$4\" \"$2\" || wpctl set-volume \"$(n \"$4\")\" \"$1\";"
+    "[ -z \"$3\" ] || pactl set-sink-mute \"$4\" \"$3\" || wpctl set-mute \"$(n \"$4\")\" \"$3\"";
+
 static struct {
     bool on, known, muted;
+    bool told; /* there was an answer, maybe without a volume */
     int volume;
+    char target[256]; /* the chosen output, "" for the default */
     int fd; /* a program on its way, if pid is set */
     pid_t pid;
     bool setting;
@@ -93,9 +107,10 @@ static void start(void)
     posix_spawnattr_setpgroup(&attr, 0);
     posix_spawnattr_setsigmask(&attr, &none);
     posix_spawnattr_setsigdefault(&attr, &all);
-    char sh[] = "sh", c[] = "-c", script[sizeof set_script + sizeof get_script];
-    snprintf(script, sizeof script, "%s", S.setting ? set_script : get_script);
-    char *argv[] = {sh, c, script, sh, part, cent, mute, NULL};
+    bool chosen = *S.target;
+    char sh[] = "sh", c[] = "-c", script[MAX(sizeof set_script, sizeof set_chosen) + sizeof get_chosen];
+    snprintf(script, sizeof script, "%s", S.setting ? (chosen ? set_chosen : set_script) : chosen ? get_chosen : get_script);
+    char *argv[] = {sh, c, script, sh, part, cent, mute, S.target, NULL};
     int bad = posix_spawn(&S.pid, "/bin/sh", &files, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&files);
@@ -115,6 +130,7 @@ static void read_answer(void)
 {
     const char *s = strstr(S.answer, "Volume: ");
     int v = -1;
+    S.told = true;
     if (!s) return; /* what was known stays */
     s += 8;
     if (*s >= '0' && *s <= '9') {
@@ -152,7 +168,8 @@ void sound_quit(void)
         sound_poll(1000000);
     }
     finish(true);
-    S.on = S.known = false;
+    S.on = S.known = S.told = false;
+    S.target[0] = 0;
 }
 
 bool sound_get(int *volume, bool *muted)
@@ -171,6 +188,24 @@ void sound_set(int volume, bool muted)
     S.volume = volume;
     S.muted = muted;
     if (!S.pid && (S.want_volume >= 0 || S.want_mute >= 0)) start();
+}
+
+void sound_target(const char *id)
+{
+    if (!id) id = "";
+    if (!strcmp(S.target, id)) return;
+    finish(true);
+    snprintf(S.target, sizeof S.target, "%s", id);
+    S.known = S.told = false;
+    S.want_volume = S.want_mute = -1;
+    if (S.on) start();
+}
+
+bool sound_lost(void) { return S.told && !S.known; }
+
+void sound_again(void)
+{
+    if (S.on && !S.pid) start();
 }
 
 int sound_fd(void) { return S.fd; }

@@ -23,6 +23,7 @@
 #include "library.h"
 #include "lyrics.h"
 #include "app.h"
+#include "output.h"
 #include "player.h"
 #include "playlist.h"
 #include "sound.h"
@@ -65,6 +66,13 @@ static void test_text(void)
     CHECK(str_contains_fold("aab", "ab"));
     CHECK(!str_contains_fold("abc", "abd"));
     CHECK(!str_contains_fold("ab", "abc"));
+
+    char *v[] = {"Jazz", "jazz", "Evening Jazz", "J\xc3\xa4rvi", "Radio"};
+    strlist names = {.v = v, .n = LEN(v)};
+    CHECK(find_name(&names, "jazz") == 1 && find_name(&names, "Jazz") == 0);
+    CHECK(find_name(&names, "JAZZ") == -2 && find_name(&names, "a") == -2);
+    CHECK(find_name(&names, "j\xc3\x84RVI") == 3 && find_name(&names, "even") == 2);
+    CHECK(find_name(&names, "rock") == -1 && find_name(&names, "") == -1);
 }
 
 static void check_time(const char *s, double want)
@@ -134,6 +142,20 @@ static void add(tracklist *l, const char *path)
     track *t = track_new(path);
     tl_append(l, t);
     track_unref(t);
+}
+
+static void test_player_names(void)
+{
+    CHECK(player_name_ok("Anna") && player_name_ok("J\xc3\xa4rvi 2") && player_name_ok("a.b"));
+    CHECK(!player_name_ok("") && !player_name_ok("a/b") && !player_name_ok("..") && !player_name_ok(" a") && !player_name_ok("a "));
+    CHECK(!player_name_ok("a\nb") && !player_name_ok("a\xff") && !player_name_ok("12345678901234567890123456789012345678901"));
+    CHECK(!strcmp(player_name(), "") && !strcmp(player_title(), APP_NAME));
+    char *base = dir_state();
+    player_rename("Anna");
+    char *own = dir_state(), *want = path_join(base, "players/Anna"), *other = dir_state_of("");
+    CHECK(!strcmp(own, want) && !strcmp(base, other) && !strcmp(player_title(), "Anna"));
+    player_rename("");
+    free(base), free(own), free(want), free(other);
 }
 
 static void test_lists(void)
@@ -494,6 +516,22 @@ static void test_stats(void)
     write_file(file, b.p, b.n);
     stats_init(file);
     CHECK(stats_plays(p[3]) == 4 && stats_plays("/none") == 0 && stats_liked(p[0]) && !stats_liked(p[1]));
+
+    /* Another player writes to the same file. */
+    int fd = open(file, O_WRONLY | O_APPEND);
+    char *line = xasprintf("9\t5\t6\t%s\n3\t1\t0\t%s\n", p[3], p[1]);
+    CHECK(fd >= 0 && write(fd, line, strlen(line)) == (ssize_t)strlen(line));
+    close(fd);
+    free(line);
+    stats_add_play(p[3]), stats_like(p[1], true);
+    CHECK(stats_plays(p[3]) == 10 && stats_liked(p[3]) && stats_plays(p[1]) == 3);
+    size_t whole;
+    char *now = read_file(file, 1 << 20, &whole);
+    CHECK(write_file(file, now, whole)); /* or writes it anew */
+    free(now);
+    stats_like(p[3], false);
+    CHECK(stats_plays(p[3]) == 10 && !stats_liked(p[3]) && stats_liked(p[1]));
+    stats_like(p[1], false);
     for (int i = 0; i < 1000; i++) stats_add_play(p[0]);
     stats_free();
     stats_init(file); /* compacts */
@@ -768,6 +806,40 @@ static void test_side_by_side(const char *music)
 
     key(KEY_TAB), key(KEY_END), key('d');
     CHECK(A.focus == FOCUS_RIGHT && A.edit.n == 4);
+
+    /* What --playlist opens. */
+    strlist names = {0};
+    bool several;
+    char *list = app_find_list("even", &names, &several);
+    CHECK(list && !strcmp(list, A.edit_path) && names.n == AUTO_COUNT && !strcmp(names.v[0], "Evening"));
+    free(list);
+    CHECK(!app_find_list("rock", &names, &several) && !several);
+    CHECK(!app_find_list("e", &names, &several) && several);
+    strlist_free(&names);
+    CHECK((list = app_find_list("Evening.m3u8", &names, &several)) && !strcmp(list, A.edit_path));
+    unsigned version = A.edit.version;
+    key('O'), key('1');
+    A.vis_full = true;
+    app_show_list(list, false); /* it is open already and keeps its undo steps */
+    CHECK(A.list_shown && A.edit.version == version && A.left == LEFT_PLAYLISTS && A.focus == FOCUS_RIGHT && !A.vis_full);
+    i = view_index(&A.lists_view);
+    CHECK(i >= 0 && !strcmp(A.lists.v[i].name, "Evening.m3u8") && !A.queue.n);
+    char *elsewhere = path_join(data, "other.m3u");
+    CHECK(playlist_save(&A.edit, elsewhere));
+    free(list);
+    CHECK((list = app_find_list(elsewhere, &names, &several)) && !strcmp(list, elsewhere));
+    app_show_list(list, false);
+    CHECK(A.edit.n == 4 && !strcmp(A.edit_path, elsewhere));
+    free(list);
+    CHECK((list = app_find_list("recently", &names, &several)) && !strcmp(list, "Recently added"));
+    app_show_list(list, false);
+    CHECK(A.edit_auto == AUTO_RECENT && !A.edit_path && A.edit.n && !A.auto_play);
+    free(list);
+    CHECK((list = app_find_list("Evening", &names, &several)) != NULL);
+    app_show_list(list, false);
+    CHECK(A.edit.n == 4);
+    free(list), free(elsewhere);
+    strlist_free(&names);
     key('2'), key(KEY_END), key('R');
     input_event(&(event){.type = EV_PASTE, .text = " 2"});
     key(KEY_ENTER); /* the open list follows its file */
@@ -925,6 +997,71 @@ static void test_crossfade(void)
     player_shutdown();
     unlink(a), unlink(b), unlink(c), unlink(d);
     free(a), free(b), free(c), free(d);
+}
+
+static void test_outputs(void)
+{
+    output_info v[] = {{"Built-in Audio", "alsa_output.pci", true}, {"Kaiku \xc3\x84\xc3\xa4ni", "bluez_output.1", false},
+                       {"Kaiku", "bluez_output.2", false}, {"Monitor", "hdmi.1", false}, {"Monitor", "hdmi.2", false}};
+    output_list l = {.v = v, .n = LEN(v)};
+    CHECK(output_find(&l, "built-in audio") == 0);
+    CHECK(output_find(&l, "\xc3\xa4\xc3\x84NI") == 1);
+    CHECK(output_find(&l, "kaiku") == 2); /* the whole name wins */
+    CHECK(output_find(&l, "kai") == -2 && output_find(&l, "monitor") == -2);
+    CHECK(output_find(&l, "hdmi.2") == 4);
+    CHECK(output_find(&l, "kaikuu") == -1 && output_find(&l, "") == -1);
+    CHECK(output_again(&l, "Monitor", "hdmi.2") == 4 && output_again(&l, "Monitor", "hdmi.3") == 3);
+    CHECK(output_again(&l, "Renamed", "hdmi.1") == 3 && output_again(&l, "Renamed", "") == -1);
+
+    /* Nothing plays while the chosen output is not there, not even elsewhere. */
+    char *a = make_wav("a.wav", 48000, 48000 * 9), *b = make_wav("b.wav", 44100, 44100 * 9);
+    player_status s;
+    output_list one;
+    CHECK(output_read(&one, true) && one.n == 1);
+    CHECK(player_init(true));
+    player_set_output("Kaiku", "bluez_output.2");
+    player_play(a, 1, 2, false);
+    CHECK(wait_for(1, PLAYER_PAUSED, 2, 1000));
+    player_get_status(&s);
+    CHECK(s.absent && s.position < 2.01);
+    player_seek(4);
+    usleep(200000);
+    player_get_status(&s);
+    CHECK(s.absent && s.position >= 4 && s.position < 4.01);
+    player_play(b, 2, 3, false);
+    CHECK(wait_for(2, PLAYER_PAUSED, 3, 1000));
+    if (one.n) player_set_output(one.v[0].name, one.v[0].id);
+    CHECK(wait_for(2, PLAYER_PLAYING, 3.1, 1000));
+    player_get_status(&s);
+    CHECK(!s.absent);
+
+    /* Whoever pauses meanwhile is not surprised by music later. */
+    player_set_output("Kaiku", "");
+    CHECK(wait_for(2, PLAYER_PAUSED, 3.1, 1000));
+    player_set_paused(true);
+    player_get_status(&s);
+    CHECK(!s.absent && s.state == PLAYER_PAUSED);
+    player_set_output(NULL, NULL);
+    usleep(300000);
+    player_get_status(&s);
+    CHECK(s.state == PLAYER_PAUSED);
+    player_set_paused(false);
+    CHECK(wait_for(2, PLAYER_PLAYING, 3.2, 1000));
+    player_set_output("Kaiku", "");
+    CHECK(wait_for(2, PLAYER_PAUSED, 3.2, 1000));
+    player_set_paused(false); /* still not there */
+    usleep(200000);
+    player_get_status(&s);
+    CHECK(s.absent && s.state == PLAYER_PAUSED);
+    player_stop();
+    CHECK(wait_for(0, PLAYER_STOPPED, 0, 1000));
+    uint32_t id;
+    char msg[160];
+    CHECK(!player_take_error(&id, msg, sizeof msg));
+    player_shutdown();
+    output_list_free(&one);
+    unlink(a), unlink(b);
+    free(a), free(b);
 }
 
 static void test_player(void)
@@ -1514,6 +1651,36 @@ static void test_sound(void)
     text = read_file(told, 4096, NULL);
     CHECK(text && !strcmp(text, "set-sink-mute @DEFAULT_SINK@ 0\n"));
     free(text);
+    unlink(told);
+
+    /* A chosen output. wpctl finds its number, pactl takes the name. */
+    fake("pactl", "#!/bin/sh\nexit 1\n");
+    fake("wpctl", "#!/bin/sh\ncd \"${0%/*}\"\ncase \"$*\" in status*) echo ' |  *   46. bluez.AA.1 [vol: 0.40]'; echo ' | 47. usb [vol: 1]';;\n"
+                  "'get-volume 46') cat out;;\nget-volume*) exit 1;;\n*) echo \"$*\" >> told;; esac\n");
+    fake("out", "Volume: 0.33\n");
+    sound_init();
+    sound_target("bluez.AA.1");
+    CHECK(!sound_get(&v, &m) && sound_becomes(33, false) && !sound_lost());
+    sound_set(40, false);
+    for (int i = 0; i < 200 && access(told, F_OK); i++) usleep(10000), sound_poll(20);
+    sound_target("another");
+    for (int i = 0; i < 200 && !sound_lost(); i++) usleep(10000), sound_poll(20);
+    CHECK(sound_lost() && !sound_get(&v, &m));
+    sound_quit();
+    text = read_file(told, 4096, NULL);
+    CHECK(text && !strcmp(text, "set-volume 46 0.40\n"));
+    free(text);
+    unlink(told);
+    fake("pactl", tool);
+    fake("out", "Volume: front-left: 39322 /  61%\nMute: no\n");
+    sound_target("bluez.AA.1");
+    sound_init();
+    CHECK(sound_becomes(61, false));
+    sound_set(50, false);
+    sound_quit();
+    text = read_file(told, 4096, NULL);
+    CHECK(text && !strcmp(text, "set-sink-volume bluez.AA.1 50%\n"));
+    free(text);
 
     setenv("PATH", path, 1);
     static const char *const files[] = {"out", "told", "wpctl", "pactl"};
@@ -1533,6 +1700,7 @@ int main(void)
     test_text();
     test_parsing();
     test_paths();
+    test_player_names();
     test_lists();
     test_playlist_files();
     test_fft();
@@ -1545,6 +1713,7 @@ int main(void)
     test_dbus();
     test_library();
     test_artists();
+    test_outputs();
     test_player();
     test_crossfade();
     test_station_lists();

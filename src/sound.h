@@ -1,7 +1,8 @@
 /*
  * The volume of the output in use, such as the speakers or the headphones: the
  * one that the keys of the keyboard change. PipeWire or PulseAudio is asked in
- * the background about the default output, with their programs wpctl and pactl.
+ * the background about the default output, or about a chosen one, with their
+ * programs wpctl and pactl.
  */
 #pragma once
 #include <stdbool.h>
@@ -14,6 +15,13 @@ void sound_quit(void);
 bool sound_get(int *volume, bool *muted);
 /* The known state is the new one at once. */
 void sound_set(int volume, bool muted);
+
+/* Turns to another output: an id from output.h, or NULL for the default one. */
+void sound_target(const char *id);
+/* There was an answer about it, but without a volume. */
+bool sound_lost(void);
+/* Asks again at once, because the output has just come back. */
+void sound_again(void);
 
 int sound_fd(void); /* for poll(), or -1 */
 void sound_poll(int every_ms); /* reads an answer, and asks again after this time */

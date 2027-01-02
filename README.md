@@ -21,6 +21,10 @@ source, so there is nothing to install besides the program itself.
 - **Favourites, most played and recently added** as playlists that make
   themselves
 - **Sleep timer** that fades the music out
+- **Several players at once**, each with its own headphones, queue and volume, so that
+  everybody hears their own music
+- **Plays through the headphones you choose**, by name, and waits for them when the
+  connection is lost
 - **Even loudness** from ReplayGain and R128 tags, by album or by track
 - **Media keys and desktop controls** through MPRIS, and control from scripts
   with commands such as `dcamp --next`
@@ -112,6 +116,7 @@ Press `?` in the program for all keys. The most important ones:
 | `*`             | add to the favourites, or remove from them                  |
 | `e` `E`         | equalizer, turn it on or off                                |
 | `X`             | crossfade                                                   |
+| `D`             | choose the speakers or headphones to play through           |
 | `z`             | sleep timer                                                 |
 | `M`             | even out loudness by album, by track, or not at all         |
 | `t`             | choose a theme                                              |
@@ -188,6 +193,26 @@ for example one called "Radio". Playlists with stations from other programs work
 A station cannot be rewound. After a pause it continues with what is on the air then.
 If the connection breaks down, dcamp tries to restore it for about half a minute.
 
+### Choosing the output
+
+Music goes to the default output of the system. `D` chooses another one, such as
+Bluetooth headphones or a USB sound card, also while something is playing. The choice
+is remembered. For one session it can be made on the command line, where a part of the
+name is enough:
+
+```sh
+dcamp --list-devices           # the names, * marks the default
+dcamp --dev "WH-1000XM4"
+```
+
+When the connection to the chosen output is lost, the music pauses instead of moving to
+the speakers, and goes on when the output is back. `Space` cancels that, and `D` chooses
+another one.
+
+The names come from PipeWire or PulseAudio, where headphones have the name that was
+given to them in the Bluetooth settings. Without either, dcamp uses ALSA, which usually
+knows sound cards but no Bluetooth devices.
+
 ### Volume
 
 The volume is that of the output in use, the same that the keys of the keyboard
@@ -230,6 +255,50 @@ The library is the music folder of your desktop, usually `~/Music`. To use anoth
 one, open it in the file browser and press `L`, or start with `--library DIR`.
 Tags are read once and kept in a cache; later only changed files are read.
 
+### Starting with a playlist
+
+```sh
+dcamp --playlist Jazz          # opens the playlist
+dcamp --playlist Jazz --play   # and plays it at once
+dcamp --play                   # goes on where the last session ended
+```
+
+A part of the name is enough, and `"Most played"`, `"Recently added"` and `Favourites`
+work too, as does the path of an M3U file. If the name is not clear, dcamp lists the
+playlists. If dcamp is already running, the playlist opens there instead of in a second
+player.
+
+### Several players at once
+
+Give each player a name, and everybody can listen to their own music from the same
+computer:
+
+```sh
+dcamp --name Anna --dev "WH-1000XM4" --playlist Jazz --play
+dcamp --name Ville --dev "JBL Tune" --playlist Rock --play
+```
+
+A player with a name keeps its own queue, position, output, volume, theme, favourites
+and listening history, so the next time `dcamp --name Anna` is enough. The music library
+and the playlists are shared. Each player runs in a terminal of its own.
+
+```sh
+dcamp --players                # all of them, * marks the selected one
+dcamp --name Anna --next       # commands for one
+dcamp --all --pause            # and for every one
+dcamp --name Ville --select    # commands without a name go to Ville from now on
+```
+
+`+` and `-` change the volume of the output of that player. The volume keys of the
+keyboard belong to the desktop, which changes the default output. To have them change the
+selected player instead, bind them to `dcamp --volume +5` and `dcamp --volume -5` in the
+settings of the desktop. Media keys go to the player that the desktop chooses, usually
+the one used last.
+
+How many Bluetooth headphones can play at once depends on the adapter; if the sound
+breaks up, a second adapter helps. A second `dcamp` without a name works too, but it
+cannot be controlled from outside and remembers nothing.
+
 ### Control from the command line
 
 These commands act on the player that is already running, so they can be bound to
@@ -254,6 +323,7 @@ work without any setup, and so does `playerctl`.
 |----------------------------------------|----------------------------------------------|
 | `~/.local/share/dcamp/playlists/`      | playlists as ordinary `.m3u8` files          |
 | `~/.local/state/dcamp/`                | settings, queue and position, saved on exit; play counts and favourites |
+| `~/.local/state/dcamp/players/NAME/`   | the same of the player with that name        |
 | `~/.cache/dcamp/library`               | search index, can be deleted at any time     |
 | `~/.config/dcamp/themes/*.theme`       | your own themes                              |
 | `~/.config/dc/config`                  | optional settings shared by the dc programs  |

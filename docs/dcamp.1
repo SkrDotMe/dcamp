@@ -1,4 +1,4 @@
-.TH DCAMP 1 "2027-01-02" "dcamp 1.9.0" "User Commands"
+.TH DCAMP 1 "2027-01-02" "dcamp 1.11.0" "User Commands"
 .SH NAME
 dcamp \- music player for the terminal
 .SH SYNOPSIS
@@ -47,6 +47,41 @@ an album stay gapless. The choice is remembered.
 The music folder that the search and the list of artists cover. The choice is remembered. The default is
 the music folder of the desktop.
 .TP
+.BR \-\-dev " \fINAME\fR"
+Play through these speakers or headphones in this session, for example
+.BR \-\-dev " \(dqWH-1000XM4\(dq."
+A part of the name is enough if it is clear. When the output is lost, the music pauses
+until it is back. The key
+.B D
+chooses an output for later sessions too.
+.TP
+.B \-\-list\-devices
+List the outputs that
+.B \-\-dev
+can choose, with their names and ids. An asterisk marks the default.
+.TP
+.BR \-\-playlist " \fINAME\fR"
+Open a playlist. A part of the name is enough if it is clear. The automatic playlists,
+such as
+.BR \(dqMost\ played\(dq ,
+and the path of an M3U file work too. Nothing is played without
+.BR \-\-play .
+If the player is already running, the playlist is opened there.
+.TP
+.B \-\-play
+Start playing at once: the playlist of
+.BR \-\-playlist ,
+which replaces the queue, or else the queue of the last session. If the player is already
+running, this starts the music there.
+.TP
+.BR \-\-name " \fINAME\fR"
+Start a player with this name, beside others that run. It keeps its own queue, output,
+settings, favourites and listening history; the library and the playlists are shared. With
+.B \-\-dev
+the output is remembered too. With a command, the command is for that player. The name
+.B dcamp
+means the player without a name.
+.TP
 .BR \-n ", " \-\-null\-output
 Play silently, without a sound device.
 .TP
@@ -63,7 +98,24 @@ Show a summary of the options.
 .BR \-V ", " \-\-version
 Show the version.
 .SH COMMANDS
-These control the player that is already running, in the given order.
+These control the player that is already running, in the given order. Only
+.B \-\-play
+and
+.B \-\-playlist
+start one if there is none and they are given without other commands.
+If several players run, commands are for the selected one, which is the first that was
+started until another is selected.
+.TP
+.BR \-\-name " \fINAME\fR, " \-\-all
+The commands are for the player with this name, or for every one.
+.TP
+.B \-\-select
+Make the player of
+.B \-\-name
+the selected one.
+.TP
+.B \-\-players
+List the players that run. An asterisk marks the selected one.
 .TP
 .BR \-\-play ", " \-\-pause ", " \-\-toggle ", " \-\-stop
 Start, pause, switch between the two, or stop.
@@ -105,6 +157,9 @@ Playlists in M3U format.
 .TP
 .I ~/.local/state/dcamp/
 Settings, queue and position, written on exit, and the listening history.
+.TP
+.I ~/.local/state/dcamp/players/NAME/
+The same of the player with that name.
 .TP
 .I NAME.lrc
 Lyrics of the audio file \fINAME\fR in the same folder.

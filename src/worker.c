@@ -18,6 +18,7 @@ typedef struct job {
     struct job *next;
     track *t;      /* scan or lyrics */
     bool lyrics;
+    bool outputs;
     strlist paths; /* walk */
     char *count;   /* folder */
     unsigned version;
@@ -146,6 +147,11 @@ static result *run(job *j)
         else tags_read(j->t->path, &r->tags);
         return r;
     }
+    if (j->outputs) {
+        r->type = RESULT_OUTPUTS;
+        output_read(&r->outputs, false); /* empty if it fails */
+        return r;
+    }
     r->tag = j->tag;
     if (j->count) {
         census c = {COUNT_ENTRIES, now_ns() + COUNT_NS, 0};
@@ -245,6 +251,13 @@ void worker_find_lyrics(track *t)
     enqueue(&W.urgent, j);
 }
 
+void worker_list_outputs(void)
+{
+    job *j = xcalloc(1, sizeof *j);
+    j->outputs = true;
+    enqueue(&W.urgent, j);
+}
+
 void worker_walk(strlist paths, int tag)
 {
     job *j = xcalloc(1, sizeof *j);
@@ -287,6 +300,7 @@ void result_free(result *r)
     tags_free(&r->tags);
     lyrics_free(&r->lyrics);
     strlist_free(&r->files);
+    output_list_free(&r->outputs);
     free(r);
 }
 

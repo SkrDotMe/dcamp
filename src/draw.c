@@ -543,7 +543,8 @@ static void draw_header(int w)
 {
     style bar = normal();
     int x = 1;
-    x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
+    x += scr_text(x, 0, w, "\xe2\x99\xaa ", accent());
+    x += scr_text(x, 0, MIN(w - x, MAX(8, w / 6)), player_title(), accent()) + 2;
     static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics", "Radio", "Library"};
     static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5, [LEFT_RADIO] = 6, [LEFT_LIBRARY] = 7};
     int active = A.vis_full ? 3 : A.focus == FOCUS_RIGHT ? A.list_shown ? 1 : 2 : tab_of[A.left];
@@ -594,7 +595,8 @@ static void draw_now_playing(int y, int w)
     scr_put(1, y, icon, (style){active ? TH.playing : TH.dim, TH.bg, ATTR_BOLD});
     char info[96] = "";
     bool song = active && app_on_air() && A.st.title[0]; /* the station tells what it plays */
-    if (active && app_on_air() && A.st.waiting) snprintf(info, sizeof info, A.st.id ? "waiting for the station ..." : "connecting ...");
+    if (A.st.absent && A.output) snprintf(info, sizeof info, "waiting for %s", A.output);
+    else if (active && app_on_air() && A.st.waiting) snprintf(info, sizeof info, A.st.id ? "waiting for the station ..." : "connecting ...");
     else if (active && A.st.info.rate) format_audio(info, sizeof info);
     int right = str_width(info);
     if (right + 30 > w) right = 0;

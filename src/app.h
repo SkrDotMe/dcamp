@@ -104,6 +104,7 @@ typedef struct {
     char *edit_path;     /* the open playlist, or */
     auto_list edit_auto; /* the open automatic one */
     bool auto_stale;     /* its content has changed */
+    bool auto_play;      /* as soon as the library has been read */
     bool edit_unsaved;   /* durations that the file does not have yet */
     view edit_view;
 
@@ -120,6 +121,7 @@ typedef struct {
 
     /* search in the library */
     char *library; /* its folder, NULL if unknown */
+    char *shared_library; /* that of the player without a name, for the others */
     char query[256];
     tracklist found;
     view found_view;
@@ -164,6 +166,12 @@ typedef struct {
     eq_settings eq;
     int eq_band; /* selected in the dialog */
     int crossfade; /* seconds */
+    char *output, *output_id;             /* chosen one of output.h, NULL for the default */
+    char *kept_output, *kept_output_id;   /* the one that is remembered */
+    output_list outputs;                  /* in the menu */
+    bool guest;            /* another player has this name: leave its state alone */
+    bool null_output;                     /* there is no sound, so nothing to choose */
+    unsigned outputs_seen;                /* player_status.outputs */
     unsigned jumps;        /* counts seeks, for mpris.c */
     unsigned tags_version; /* counts arrivals of tags */
     player_status st;
@@ -214,6 +222,7 @@ void app_save_state(void);
 void app_free(void);
 /* Applies finished background work and player events. */
 bool input_choosing_theme(void);
+void input_choose_output(void); /* opens the menu with A.outputs */
 void app_poll(void);
 /* Milliseconds until app_poll has to run although nothing happens, or -1. */
 int app_timeout(void);
@@ -255,6 +264,8 @@ void app_set_repeat(repeat_mode mode);
 void app_set_gain(gain_mode mode);
 void app_apply_eq(void); /* after a change of A.eq */
 void app_set_crossfade(int seconds);
+/* One of output.h, or NULL for the default. keep: for later sessions too. */
+void app_set_output(const char *name, const char *id, bool keep);
 #define SLEEP_AFTER_TRACK (-1)
 void app_set_sleep(int minutes); /* 0 turns the timer off */
 int app_sleep_minutes(void);     /* left, rounded up; 0 if there is no timer */
@@ -273,6 +284,12 @@ void app_play_tracks(const tracklist *src, int from); /* replaces the queue by c
 /* Opens a playlist in the right panel. */
 void app_edit_playlist(const char *path);
 void app_close_edit(void);
+/* The playlist that a user means by its name or file: the path of the file, or
+ * the name of an automatic one. NULL if there is none or *several; names gets
+ * all there are. Works before app_init. */
+char *app_find_list(const char *text, strlist *names, bool *several);
+/* Opens what app_find_list returned, and plays it if wanted. */
+void app_show_list(const char *list, bool play);
 const char *app_auto_name(auto_list a);
 auto_list app_auto_find(const entry *e); /* AUTO_NONE for ordinary playlists */
 void app_auto_collect(auto_list a, tracklist *out);

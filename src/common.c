@@ -259,6 +259,29 @@ bool str_contains_fold(const char *hay, const char *needle)
     return false;
 }
 
+bool str_same_fold(const char *a, const char *b)
+{
+    while (*a && *b)
+        if (cp_fold(utf8_next(&a)) != cp_fold(utf8_next(&b))) return false;
+    return !*a && !*b;
+}
+
+int find_name(const strlist *names, const char *text)
+{
+    /* From the strictest meaning to the loosest. */
+    for (int how = 0; how < 3 && *text; how++) {
+        int found = -1;
+        for (size_t i = 0; i < names->n; i++) {
+            const char *name = names->v[i];
+            if (how == 0 ? strcmp(name, text) : how == 1 ? !str_same_fold(name, text) : !str_contains_fold(name, text)) continue;
+            if (found >= 0) return -2;
+            found = (int)i;
+        }
+        if (found >= 0) return found;
+    }
+    return -1;
+}
+
 size_t str_hash(const char *s)
 {
     uint64_t h = 14695981039346656037u; /* FNV-1a */
@@ -436,8 +459,35 @@ static char *xdg(const char *var, const char *fallback)
 
 char *dir_config(void) { return xdg("XDG_CONFIG_HOME", ".config"); }
 char *dir_data(void) { return xdg("XDG_DATA_HOME", ".local/share"); }
-char *dir_state(void) { return xdg("XDG_STATE_HOME", ".local/state"); }
 char *dir_cache(void) { return xdg("XDG_CACHE_HOME", ".cache"); }
+
+static char player[MAX_PLAYER_NAME + 1];
+
+void player_rename(const char *name) { snprintf(player, sizeof player, "%s", name); }
+const char *player_name(void) { return player; }
+const char *player_title(void) { return *player ? player : APP_NAME; }
+
+bool player_name_ok(const char *name)
+{
+    size_t n = strlen(name);
+    if (!n || n > MAX_PLAYER_NAME || *name == '.' || *name == ' ' || name[n - 1] == ' ') return false;
+    for (const char *s = name; *s;) {
+        uint32_t c = utf8_next(&s);
+        if (c < ' ' || c == 127 || c == '/' || c == 0xfffd) return false;
+    }
+    return true;
+}
+
+char *dir_state_of(const char *name)
+{
+    char *base = xdg("XDG_STATE_HOME", ".local/state");
+    if (!*name) return base;
+    char *p = xasprintf("%s/players/%s", base, name);
+    free(base);
+    return p;
+}
+
+char *dir_state(void) { return dir_state_of(player); }
 
 char *dir_music(void)
 {

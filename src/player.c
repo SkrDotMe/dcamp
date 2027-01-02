@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "miniaudio_config.h"
+#include "output.h"
 #include "stream.h"
 
 #define RING_FRAMES ((uint64_t)1 << 18) /* 5.4 s at 48 kHz */
@@ -28,6 +29,10 @@
 #define MAX_ERRORS 8
 #define EQ_NEW 4 /* flags a filter that the callback has not picked up */
 #define PREBUFFER_MS 1500 /* of a station, before it becomes audible */
+#define LOOK_NS 2000000000u  /* how often an output that is not there is looked for */
+#define WATCH_MS 500         /* how often a chosen output is watched while playing */
+#define QUIET_NS 1000000000u /* it may have gone if it asks for nothing this long */
+#define STUCK_NS 3000000000u /* and is opened again after this, even if it is there */
 
 /* What the tags say about a track, as far as it affects playback. */
 typedef struct {
@@ -78,6 +83,7 @@ static struct {
     _Atomic uint64_t block_time;
     _Atomic bool silent; /* the pause fade has completed */
     _Atomic bool device_lost;
+    _Atomic bool moved; /* the sound server has changed the output */
     float gain; /* callback only */
     float ramp_step;
     int eq_front;
@@ -102,11 +108,16 @@ static struct {
     error_entry errors[MAX_ERRORS];
     int nerrors;
     struct {
-        bool quit, play, stop, seek, regain, start_paused;
+        bool quit, play, stop, seek, regain, start_paused, output;
         char *path;
         uint32_t id;
         double pos;
+        char out_name[256], out_id[256];
     } cmd;
+    bool away;   /* the chosen output is not there, so no device is open */
+    bool resume; /* paused only because of that */
+    char out_seen[256]; /* its id */
+    unsigned out_changes;
     bool starting; /* a play command is being carried out */
     char *next_path;
     uint32_t next_id;
@@ -122,6 +133,9 @@ static struct {
     bool ctx_ok;
     ma_device dev;
     bool dev_open, dev_running;
+    uint64_t dev_since; /* when it was started */
+    char out_name[256], out_id[256]; /* the chosen output, "" for the default */
+    uint64_t look_at; /* time to look for it again */
     decoder *dec;   /* feeding the last segment */
     float dec_gain; /* linear, applied while decoding */
     uint64_t dec_pos;
@@ -240,6 +254,7 @@ static void on_data(ma_device *dev, void *output, const void *input, ma_uint32 f
 static void on_notification(const ma_device_notification *n)
 {
     if (n->type == ma_device_notification_type_stopped) atomic_store(&P.device_lost, true);
+    if (n->type == ma_device_notification_type_rerouted) atomic_store(&P.moved, true);
 }
 
 /* ------------------------------------------------------ decoder thread --- */
@@ -260,21 +275,22 @@ static void push_error(uint32_t id, const char *fmt, const char *arg)
 
 static bool open_context(void)
 {
-    if (P.ctx_ok) return true;
-    static const ma_backend real[] = {ma_backend_pulseaudio, ma_backend_alsa, ma_backend_jack};
-    static const ma_backend null_backend[] = {ma_backend_null};
-    ma_context_config cfg = ma_context_config_init();
-    cfg.pulse.pApplicationName = APP_NAME;
-    cfg.jack.pClientName = APP_NAME;
-    ma_result r = P.null_output ? ma_context_init(null_backend, 1, &cfg, &P.ctx)
-                                : ma_context_init(real, LEN(real), &cfg, &P.ctx);
-    P.ctx_ok = r == MA_SUCCESS;
+    if (!P.ctx_ok) P.ctx_ok = output_connect(&P.ctx, P.null_output);
     return P.ctx_ok;
+}
+
+static void close_context(void)
+{
+    if (P.ctx_ok) ma_context_uninit(&P.ctx);
+    P.ctx_ok = false;
 }
 
 static void close_device(void)
 {
     if (!P.dev_open) return;
+    /* ma_device_uninit waits for a thread of its own without waking it up, which
+     * takes forever when the sound server has taken the output away. */
+    if (P.dev_running) ma_device_stop(&P.dev);
     ma_device_uninit(&P.dev);
     P.dev_open = P.dev_running = false;
     atomic_store(&P.device_lost, false);
@@ -289,13 +305,50 @@ static void update_eq_locked(void)
     P.eq_back = atomic_exchange_explicit(&P.eq_mid, P.eq_back | EQ_NEW, memory_order_acq_rel) & 3;
 }
 
+static void publish_output_locked(void)
+{
+    memcpy(P.out_seen, P.out_id, sizeof P.out_seen);
+    P.out_changes++;
+}
+
+/* Looks for the chosen output among those that are there now. */
+static bool locate(ma_device_id *id, ma_backend *backend)
+{
+    output_list l;
+    int i = output_read(&l, P.null_output) ? output_again(&l, P.out_name, P.out_id) : -1;
+    if (i >= 0) {
+        memset(id, 0, sizeof *id);
+        *backend = (ma_backend)l.kind;
+        if (*backend == ma_backend_pulseaudio) snprintf(id->pulse, sizeof id->pulse, "%s", l.v[i].id);
+        if (*backend == ma_backend_alsa) snprintf(id->alsa, sizeof id->alsa, "%s", l.v[i].id);
+        if (strcmp(P.out_id, l.v[i].id)) {
+            snprintf(P.out_id, sizeof P.out_id, "%s", l.v[i].id);
+            pthread_mutex_lock(&P.mx);
+            publish_output_locked();
+            pthread_mutex_unlock(&P.mx);
+            notify();
+        }
+    }
+    output_list_free(&l);
+    return i >= 0;
+}
+
+/* Also succeeds if the chosen output is not there. Then P.away is set and the
+ * music can be prepared, but nothing plays. */
 static bool open_device(uint32_t rate)
 {
     if (P.dev_open && P.dev_rate == rate) return true;
     close_device();
-    if (!open_context()) {
-        push_error(0, "%s", "no audio output found (PulseAudio/PipeWire, ALSA or JACK)");
-        return false;
+    ma_device_id id;
+    ma_backend backend = ma_backend_null;
+    bool chosen = *P.out_name, here = !chosen || locate(&id, &backend);
+    if (chosen && here && P.ctx_ok && P.ctx.backend != backend) close_context();
+    if (here && !open_context()) {
+        if (!chosen) {
+            push_error(0, "%s", "no audio output found (PulseAudio/PipeWire, ALSA or JACK)");
+            return false;
+        }
+        here = false;
     }
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
     cfg.playback.format = ma_format_f32;
@@ -307,22 +360,30 @@ static bool open_device(uint32_t rate)
     cfg.dataCallback = on_data;
     cfg.notificationCallback = on_notification;
     cfg.pulse.pStreamNamePlayback = "Music";
-    ma_result r = ma_device_init(&P.ctx, &cfg, &P.dev);
+    if (chosen) cfg.playback.pDeviceID = &id; /* the sound server never moves such a stream */
+    ma_result r = here ? ma_device_init(&P.ctx, &cfg, &P.dev) : MA_NO_DEVICE;
     if (r != MA_SUCCESS) {
-        push_error(0, "cannot open the audio device: %s", ma_result_description(r));
-        return false;
+        if (!chosen) {
+            push_error(0, "cannot open the audio device: %s", ma_result_description(r));
+            return false;
+        }
+        here = false; /* it has gone just now, or is not ready yet */
     }
-    P.dev_open = true;
+    P.dev_open = here;
     P.ramp_step = 1.0f / (RAMP_SECONDS * (float)rate);
     P.gain = 0;
     P.eq_mem = (eq_state){0};
-    uint32_t inner = P.dev.playback.internalSampleRate ? P.dev.playback.internalSampleRate : rate;
-    uint64_t lat = (uint64_t)P.dev.playback.internalPeriodSizeInFrames * rate / inner *
-                   (P.dev.playback.internalPeriods > 1 ? P.dev.playback.internalPeriods - 1 : 1);
+    uint64_t lat = 0;
+    if (here) {
+        uint32_t inner = P.dev.playback.internalSampleRate ? P.dev.playback.internalSampleRate : rate;
+        lat = (uint64_t)P.dev.playback.internalPeriodSizeInFrames * rate / inner *
+              (P.dev.playback.internalPeriods > 1 ? P.dev.playback.internalPeriods - 1 : 1);
+    }
     pthread_mutex_lock(&P.mx);
+    P.away = !here;
     P.dev_rate = rate;
     P.latency = (uint32_t)MIN(lat, (uint64_t)rate / 2);
-    P.backend = ma_get_backend_name(P.ctx.backend);
+    if (here) P.backend = ma_get_backend_name(P.ctx.backend);
     update_eq_locked();
     pthread_mutex_unlock(&P.mx);
     return true;
@@ -338,8 +399,10 @@ static void stop_device(void)
 
 static void start_device(void)
 {
-    if (P.dev_running || !open_device(P.dev_rate)) return;
+    if (P.dev_running || !open_device(P.dev_rate) || P.away) return;
     atomic_store(&P.device_lost, false);
+    atomic_store(&P.moved, false);
+    P.dev_since = now_ns();
     ma_result r = ma_device_start(&P.dev);
     if (r == MA_SUCCESS) P.dev_running = true;
     else push_error(0, "cannot start the audio device: %s", ma_result_description(r));
@@ -450,6 +513,7 @@ static void halt(void)
     pthread_mutex_lock(&P.mx);
     flush_locked();
     P.state = PLAYER_STOPPED;
+    P.away = P.resume = false;
     P.starting = false;
     P.seek_target = -1;
     pthread_mutex_unlock(&P.mx);
@@ -839,6 +903,83 @@ static void follow_station(uint64_t wr, size_t got)
     atomic_store(&P.hold, hold);
 }
 
+/* ------------------------------------------------------ chosen output --- */
+
+static void do_output(const char *name, const char *id)
+{
+    close_device(); /* opened again when there is something to play */
+    snprintf(P.out_name, sizeof P.out_name, "%s", name);
+    snprintf(P.out_id, sizeof P.out_id, "%s", id);
+    pthread_mutex_lock(&P.mx);
+    publish_output_locked();
+    if (P.state == PLAYER_PAUSED && P.resume) {
+        P.state = PLAYER_PLAYING;
+        atomic_store(&P.paused, false);
+    }
+    P.away = P.resume = false;
+    pthread_mutex_unlock(&P.mx);
+    notify();
+}
+
+/* While the chosen output is not there: looks for it if that makes sense now.
+ * What should be playing waits for it in a pause. */
+static player_state await_output(player_state state)
+{
+    pthread_mutex_lock(&P.mx);
+    bool look = state == PLAYER_PLAYING || (P.resume && now_ns() >= P.look_at);
+    pthread_mutex_unlock(&P.mx);
+    if (!look) return state;
+    open_device(P.dev_rate);
+    P.look_at = now_ns() + LOOK_NS;
+    pthread_mutex_lock(&P.mx);
+    bool was = P.resume;
+    if (P.away && P.state == PLAYER_PLAYING) {
+        P.state = PLAYER_PAUSED;
+        P.paused_since = now_ns();
+        atomic_store(&P.paused, true);
+        P.resume = true;
+    } else if (!P.away) {
+        if (P.state == PLAYER_PAUSED && P.resume) {
+            P.state = PLAYER_PLAYING;
+            atomic_store(&P.paused, false);
+        }
+        P.resume = false;
+    }
+    state = P.state;
+    bool changed = P.resume != was;
+    pthread_mutex_unlock(&P.mx);
+    if (state == PLAYER_PAUSED) close_device(); /* not wanted after all */
+    if (changed) notify();
+    return state;
+}
+
+/* A sound server ends the stream of an output that is taken away, but tells
+ * nothing about it here: the output just asks for no more sound. Returns true
+ * if the device was closed. */
+static bool watch_output(void)
+{
+    uint64_t now = now_ns(), heard = MAX(atomic_load(&P.block_time), P.dev_since);
+    uint64_t quiet = now > heard ? now - heard : 0;
+    if (!atomic_exchange(&P.moved, false) && quiet < QUIET_NS) return false;
+    char before[sizeof P.out_id];
+    memcpy(before, P.out_id, sizeof before);
+    ma_device_id id;
+    ma_backend backend;
+    if (locate(&id, &backend) && !strcmp(before, P.out_id) && quiet < STUCK_NS) return false;
+    close_device();
+    return true;
+}
+
+/* How long nothing has to be done while there is no device. */
+static int64_t idle(void)
+{
+    pthread_mutex_lock(&P.mx);
+    bool looking = P.away && P.resume;
+    pthread_mutex_unlock(&P.mx);
+    uint64_t now = now_ns();
+    return !looking ? -1 : P.look_at > now ? (int64_t)((P.look_at - now) / 1000000) + 1 : 1;
+}
+
 /* Performs one unit of work. Returns how long the thread may sleep in ms,
  * 0 to be called again at once or -1 to wait for a command. */
 static int64_t work(void)
@@ -850,13 +991,13 @@ static int64_t work(void)
     pthread_mutex_unlock(&P.mx);
     if (state == PLAYER_STOPPED) return -1;
     if (changed) cancel_queued_next();
+    if (P.away) state = await_output(state);
 
     if (atomic_load(&P.device_lost) && P.dev_running) {
         /* Unplugged or the sound server restarted: reopen at the same spot. */
         uint32_t rate = P.dev_rate;
         close_device();
-        if (P.ctx_ok) ma_context_uninit(&P.ctx);
-        P.ctx_ok = false;
+        close_context();
         atomic_store(&P.device_lost, false);
         struct timespec ts = {0, 300000000};
         nanosleep(&ts, NULL);
@@ -936,17 +1077,20 @@ static int64_t work(void)
 
     if (state == PLAYER_PLAYING) {
         start_device();
+        if (P.away) return 0;
         if (!P.dev_running) {
             halt();
             return -1;
         }
+        if (*P.out_name && watch_output()) return 0;
         if (P.dec && skip > rd) return 10; /* the reader is about to jump */
         uint64_t keep = P.dec ? limit / 2 : 0;
-        return (int64_t)((queued > keep ? queued - keep : 0) * 1000 / P.dev_rate) + 10;
+        int64_t ms = (int64_t)((queued > keep ? queued - keep : 0) * 1000 / P.dev_rate) + 10;
+        return *P.out_name ? MIN(ms, (int64_t)WATCH_MS) : ms;
     }
     if (!P.dev_running) {
         park();
-        return -1;
+        return idle();
     }
     if (atomic_load(&P.silent) && now_ns() - P.paused_since > IDLE_NS) {
         park();
@@ -965,7 +1109,7 @@ static void *decoder_main(void *arg)
     int64_t wait_ms = -1;
     pthread_mutex_lock(&P.mx);
     for (;;) {
-        bool pending = P.cmd.quit || P.cmd.play || P.cmd.stop || P.cmd.seek || P.cmd.regain;
+        bool pending = P.cmd.quit || P.cmd.play || P.cmd.stop || P.cmd.seek || P.cmd.regain || P.cmd.output;
         if (!pending && wait_ms) {
             if (wait_ms < 0) {
                 pthread_cond_wait(&P.cv, &P.mx);
@@ -980,7 +1124,7 @@ static void *decoder_main(void *arg)
         }
         if (P.cmd.quit) break;
         __typeof__(P.cmd) c = P.cmd;
-        P.cmd.play = P.cmd.stop = P.cmd.seek = P.cmd.regain = false;
+        P.cmd.play = P.cmd.stop = P.cmd.seek = P.cmd.regain = P.cmd.output = false;
         P.cmd.path = NULL;
         P.starting = c.play;
         uint64_t cancelled;
@@ -988,6 +1132,7 @@ static void *decoder_main(void *arg)
         (void)r;
         pthread_mutex_unlock(&P.mx);
 
+        if (c.output) do_output(c.out_name, c.out_id);
         if (c.stop) halt();
         if (c.play) begin(c.path, c.id, c.pos, c.start_paused);
         else if (c.seek) do_seek(c.pos);
@@ -1000,7 +1145,7 @@ static void *decoder_main(void *arg)
     pthread_mutex_unlock(&P.mx);
     halt();
     close_device();
-    if (P.ctx_ok) ma_context_uninit(&P.ctx);
+    close_context();
     free(P.dec_meta.album);
     free(P.ready_meta.album);
     return NULL;
@@ -1066,6 +1211,7 @@ void player_play(const char *path, uint32_t id, double start, bool paused)
     P.cmd.start_paused = paused;
     P.cmd.play = true;
     P.cmd.stop = P.cmd.seek = false;
+    P.resume = false;
     P.seek_target = -1;
     free(P.next_path); /* the caller announces the new successor */
     P.next_path = NULL;
@@ -1092,6 +1238,7 @@ void player_set_paused(bool paused)
     } else if (P.state != PLAYER_STOPPED) {
         atomic_store(&P.paused, paused);
         P.state = paused ? PLAYER_PAUSED : PLAYER_PLAYING;
+        P.resume = false;
         P.paused_since = now_ns();
         pthread_cond_signal(&P.cv);
     }
@@ -1124,6 +1271,23 @@ void player_seek(double seconds)
     pthread_mutex_unlock(&P.mx);
 }
 
+void player_set_output(const char *name, const char *id)
+{
+    pthread_mutex_lock(&P.mx);
+    snprintf(P.cmd.out_name, sizeof P.cmd.out_name, "%s", name ? name : "");
+    snprintf(P.cmd.out_id, sizeof P.cmd.out_id, "%s", name && id ? id : "");
+    P.cmd.output = true;
+    pthread_cond_signal(&P.cv);
+    pthread_mutex_unlock(&P.mx);
+}
+
+void player_get_output(char *id, size_t n)
+{
+    pthread_mutex_lock(&P.mx);
+    snprintf(id, n, "%s", P.out_seen);
+    pthread_mutex_unlock(&P.mx);
+}
+
 void player_set_volume(float linear) { atomic_store(&P.volume, CLAMP(linear, 0.0f, 1.0f)); }
 
 void player_set_gain_mode(gain_mode mode)
@@ -1152,6 +1316,8 @@ void player_get_status(player_status *st)
     st->state = P.state;
     st->backend = P.backend;
     st->busy = P.cmd.play || P.starting;
+    st->absent = P.state == PLAYER_PAUSED && P.away && P.resume;
+    st->outputs = P.out_changes;
     st->waiting = P.state != PLAYER_STOPPED && (!P.nseg || P.reconnecting || atomic_load(&P.hold));
     if (P.state != PLAYER_STOPPED && P.nseg) {
         uint64_t pos = playhead_locked();

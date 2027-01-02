@@ -52,7 +52,11 @@ int cp_width(uint32_t cp);
 int str_width(const char *s);
 /* Simple case folding for Latin, Greek and Cyrillic. */
 uint32_t cp_fold(uint32_t cp);
+bool str_same_fold(const char *a, const char *b);
 bool str_contains_fold(const char *hay, const char *needle);
+/* The index of the name that a user means: the exact one, else the same in any
+ * case, else one that contains the text. -1: there is none, -2: several fit. */
+int find_name(const strlist *names, const char *text);
 /* Appends the case-folded form of s. */
 void str_fold(buf *b, const char *s);
 size_t str_hash(const char *s);
@@ -78,8 +82,17 @@ bool write_file(const char *path, const char *data, size_t len);
 /* XDG base directories with the application name appended. */
 char *dir_config(void);
 char *dir_data(void);
-char *dir_state(void);
+char *dir_state(void); /* of this player */
 char *dir_cache(void);
+/* Several players can run at once if they have names. Each keeps its own state,
+ * in a folder of its own. "" is the ordinary one without a name. */
+#define MAX_PLAYER_NAME 40 /* bytes; it is a part of the path of a socket */
+void player_rename(const char *name);
+const char *player_name(void);
+const char *player_title(void); /* the name, or that of the program */
+bool player_name_ok(const char *name);
+char *dir_state_of(const char *name);
+
 /* The music folder of the desktop or ~/Music; NULL if neither exists. */
 char *dir_music(void);
 /* Decodes %XX sequences in place. */
