@@ -78,5 +78,8 @@ bool playlist_is_name(const char *name); /* .m3u or .m3u8 */
 /* Appends the entries of an M3U file. Returns false if it cannot be read. */
 bool playlist_load(tracklist *l, const char *path);
 bool playlist_save(const tracklist *l, const char *path);
+/* Counts the entries without loading them. *seconds is 0 if the file does not
+ * tell the duration of every one. */
+bool playlist_summary(const char *path, int *tracks, double *seconds);
 
 #endif

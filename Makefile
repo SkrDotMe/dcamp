@@ -2,7 +2,7 @@
 # Requires only a C11 compiler, GNU make and the libc headers.
 
 NAME    := dcamp
-VERSION := 1.8.0
+VERSION := 1.9.0
 PREFIX  ?= /usr/local
 DESTDIR ?=
 CC      ?= cc

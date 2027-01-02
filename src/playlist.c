@@ -387,6 +387,26 @@ bool playlist_load(tracklist *l, const char *path)
     return true;
 }
 
+bool playlist_summary(const char *path, int *tracks, double *seconds)
+{
+    char *text = read_file(path, 64u << 20, NULL), *save;
+    if (!text) return false;
+    double secs = 0, sum = 0;
+    bool all = true;
+    *tracks = 0;
+    for (char *line = strtok_r(text, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        if (!strncmp(line, "#EXTINF:", 8)) secs = strtod(line + 8, NULL);
+        if (*line == '#' || (strstr(line, "://") && !path_is_url(line) && strncmp(line, "file://", 7))) continue;
+        ++*tracks;
+        all &= secs > 0;
+        sum += secs;
+        secs = 0;
+    }
+    *seconds = all ? sum : 0;
+    free(text);
+    return true;
+}
+
 bool playlist_save(const tracklist *l, const char *path)
 {
     buf b = {0};

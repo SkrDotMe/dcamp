@@ -388,7 +388,7 @@ int main(int argc, char **argv)
     if (optind < argc) {
         strlist l = {0};
         for (int i = optind; i < argc; i++) strlist_push(&l, argument_path(argv[i]));
-        A.focus = FOCUS_QUEUE;
+        A.focus = FOCUS_RIGHT;
         app_add_paths(l, ADD_PLAY);
     }
 

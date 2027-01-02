@@ -23,6 +23,9 @@ const help_line help_lines[] = {
     {"5  F", "search the whole music library"},
     {"6  y", "lyrics of the current track"},
     {"7", "find radio stations on the internet"},
+    {"8", "artists and albums of the library"},
+    {"O", "show the queue or the open playlist at the right"},
+    {"H", "album names above the tracks, on or off"},
     {"v  V", "next / previous visualizer style, or off"},
     {"f  b", "full screen visualizer, turn it off or on"},
     {"t", "choose a theme with live preview"},
@@ -33,11 +36,17 @@ const help_line help_lines[] = {
     {NULL, "Files"},
     {"Enter", "open a folder, play a file or playlist now"},
     {"Left Right h l", "parent folder, open folder (also Backspace)"},
-    {"a  i", "add to the queue, add as the next track"},
+    {"a", "add to what the right panel shows: queue or playlist"},
+    {"u  U", "undo or redo that"},
+    {"i", "add to the queue as the next track"},
     {"A", "play this folder from the cursor on (new queue)"},
     {"P", "add to a playlist"},
     {"o  ~  .", "open a path or radio address, go home, hidden files"},
-    {"L", "make this folder the library that 5 searches"},
+    {"N", "file names or titles"},
+    {"L", "make this folder the library of 5 and 8"},
+    {NULL, "Library"},
+    {"Right  Left", "open an artist or album, go back"},
+    {"a  i  A  P", "add, add as next, play now, add to a playlist"},
     {NULL, "Search"},
     {"type", "words from title, artist, album or path, in any order"},
     {"Up Down  Enter", "choose a result; return to the list"},
@@ -57,8 +66,9 @@ const help_line help_lines[] = {
     {"w  P", "save the queue as a playlist, add to a playlist"},
     {"i  c  C", "play next, find the current track, clear the list"},
     {NULL, "Playlists"},
-    {"Enter  a", "play (replaces the queue), add to the queue"},
-    {"Right", "open for editing; changes are saved at once"},
+    {"Enter  a", "play (replaces the queue), add all its tracks"},
+    {"Right", "open at the right; changes are saved at once"},
+    {"Left  Backspace", "in the open one: go to the left panel, close it"},
     {"N  R  d", "new, rename, delete"},
     {"\xe2\x98\x85 lists", "make themselves; d takes tracks off the favourites"},
     {NULL, "Lyrics"},
@@ -376,7 +386,7 @@ static void pending_to(const char *path)
 {
     if (A.pending.n) app_append_to_playlist(path, &A.pending);
     if (A.pending_dirs.n) {
-        app_dirs_to_playlist(path, A.pending_dirs);
+        app_paths_to_playlist(path, A.pending_dirs);
         A.pending_dirs = (strlist){0};
     }
     tl_clear(&A.pending);
@@ -409,7 +419,13 @@ static void save_queue_as(const char *path)
         return;
     }
     toast("Saved %d tracks to %s", A.queue.n, path_base(path));
-    if (A.edit_path && !strcmp(A.edit_path, path)) app_edit_playlist(path);
+    if (A.edit_path && !strcmp(A.edit_path, path)) { /* it is another one now */
+        bool shown = A.list_shown;
+        focus_side focus = A.focus;
+        app_edit_playlist(path);
+        A.list_shown = shown;
+        A.focus = focus;
+    }
     app_reload_lists(path_base(path));
 }
 
@@ -454,9 +470,14 @@ static void create_list(const char *name)
     char *path = app_list_path(name);
     tracklist none = {0};
     mkdir_p(A.list_dir);
+    bool ok = false;
     if (access(path, F_OK) == 0) toast_error("%s already exists", path_base(path));
-    else if (!playlist_save(&none, path)) toast_error("Cannot save %s", path);
+    else if (!(ok = playlist_save(&none, path))) toast_error("Cannot save %s", path);
     app_reload_lists(path_base(path));
+    if (ok) {
+        app_edit_playlist(path);
+        toast("Now a adds to it: choose music from the files (1) or the library (8)");
+    }
     free(path);
 }
 
@@ -471,6 +492,7 @@ static void rename_list(const char *name)
     if (strcmp(from, to)) {
         if (access(to, F_OK) == 0) toast_error("%s already exists", path_base(to));
         else if (rename(from, to)) toast_error("Cannot rename %s", path_base(from));
+        else app_list_renamed(from, to);
         app_reload_lists(path_base(to));
     }
     free(to);
@@ -481,8 +503,12 @@ static void delete_answer(int i)
 {
     char *path = cursor_list();
     if (i == 1 && path) {
-        if (unlink(path)) toast_error("Cannot delete %s", path_base(path));
-        else toast("Deleted %s", path_base(path));
+        if (unlink(path)) {
+            toast_error("Cannot delete %s", path_base(path));
+        } else {
+            toast("Deleted %s", path_base(path));
+            app_list_renamed(path, NULL);
+        }
         app_reload_lists(NULL);
     }
     free(path);
@@ -546,17 +572,25 @@ static void set_vis(int step)
     toast("Visualizer: %s", vis_name(A.vis));
 }
 
+/* Exchanges the queue and the open playlist. */
+static void swap_right(void)
+{
+    if (app_list_open()) A.list_shown = !A.list_shown;
+    else toast("No playlist is open: press 2, choose one and press Right");
+}
+
 static void show_tab(int i)
 {
+    bool at_queue = !A.vis_full && A.focus == FOCUS_RIGHT && !A.list_shown;
+    bool at_library = !A.vis_full && A.focus == FOCUS_LEFT && A.left == LEFT_LIBRARY;
     A.vis_full = i == 3 && !A.vis_full;
     if (i == 0) A.left = LEFT_FILES, A.focus = FOCUS_LEFT;
-    if (i == 1) {
-        /* A second press leaves the open playlist. */
-        if (A.focus == FOCUS_LEFT && A.left == LEFT_EDIT) app_close_edit();
-        A.left = A.edit_path || A.edit_auto ? LEFT_EDIT : LEFT_PLAYLISTS;
-        A.focus = FOCUS_LEFT;
+    if (i == 1) A.left = LEFT_PLAYLISTS, A.focus = FOCUS_LEFT;
+    if (i == 2) {
+        /* A second press shows the open playlist. */
+        A.list_shown = at_queue && app_list_open();
+        A.focus = FOCUS_RIGHT;
     }
-    if (i == 2) A.focus = FOCUS_QUEUE;
     if (i == 4) {
         app_open_search();
         if (A.library) open_search_prompt();
@@ -565,6 +599,10 @@ static void show_tab(int i)
     if (i == 6) {
         app_open_radio();
         open_radio_prompt();
+    }
+    if (i == 7) {
+        if (at_library) app_library_up();
+        else app_open_library();
     }
 }
 
@@ -590,46 +628,85 @@ static strlist selected_files(void)
 static void clear_marks(void)
 {
     tracklist *l = app_tracks();
+    entries *e = A.left == LEFT_FILES ? &A.files : A.left == LEFT_LIBRARY ? &A.groups : NULL;
     if (l) tl_unmark(l);
-    else if (A.left == LEFT_FILES)
-        for (int i = 0; i < A.files.n; i++) A.files.v[i].marked = false;
+    else if (e)
+        for (int i = 0; i < e->n; i++) e->v[i].marked = false;
 }
 
+/* Of a list, or all tracks of the chosen artists or albums. */
 static void selected_tracks(tracklist *out)
 {
     tracklist *l = app_tracks();
+    if (!l && A.left == LEFT_LIBRARY) {
+        bool any = false;
+        int i = view_index(&A.groups_view);
+        for (int k = 0; k < A.groups.n; k++) {
+            if (!A.groups.v[k].marked) continue;
+            any = true;
+            app_library_collect(&A.groups.v[k], out);
+        }
+        if (!any && i >= 0) app_library_collect(&A.groups.v[i], out);
+    }
+    if (!l) return;
     bool group = tl_marked(l) > 0;
     int cur = view_index(app_view());
     for (int i = 0; i < l->n; i++)
         if (group ? l->v[i]->marked : i == cur) tl_append(out, l->v[i]);
 }
 
+/* What is appended goes to the other panel: from the left to what is shown at the
+ * right, and from there to the queue or from the queue to the open playlist. */
+static const char *append_target(void)
+{
+    if (A.focus == FOCUS_RIGHT) return A.list_shown ? NULL : A.edit_path;
+    return app_target();
+}
+
+static void add_tracks(const tracklist *t, int how)
+{
+    const char *list = how == ADD_APPEND ? append_target() : NULL;
+    if (!t->n) return;
+    if (list) app_append_to_playlist(list, t);
+    else app_add_tracks(t, how);
+}
+
+static void add_paths(strlist l, int how)
+{
+    const char *list = how == ADD_APPEND ? append_target() : NULL;
+    if (list) app_paths_to_playlist(list, l);
+    else app_add_paths(l, how);
+}
+
 static void add_selection(int how)
 {
-    if (app_tracks()) {
-        tracklist t = {0};
-        selected_tracks(&t);
-        clear_marks();
-        app_add_tracks(&t, how);
-        tl_free(&t);
-    } else if (A.left == LEFT_FILES) {
+    if (A.focus == FOCUS_LEFT && A.left == LEFT_FILES) {
         strlist l = selected_files();
         clear_marks();
-        if (l.n) app_add_paths(l, how);
-    } else if (A.left == LEFT_PLAYLISTS) {
+        if (l.n) add_paths(l, how);
+    } else if (A.focus == FOCUS_LEFT && A.left == LEFT_PLAYLISTS) {
         char *path = cursor_list();
         if (cursor_auto()) {
             tracklist t = {0};
             app_auto_collect(cursor_auto(), &t);
-            if (t.n) app_add_tracks(&t, how);
-            else toast("The list is empty");
+            if (!t.n) toast("The list is empty");
+            add_tracks(&t, how);
             tl_free(&t);
         }
-        if (path) {
+        if (path && how == ADD_APPEND && app_target() && !strcmp(path, app_target())) {
+            toast("This playlist is the one at the right; O shows the queue");
+            free(path);
+        } else if (path) {
             strlist l = {0};
             strlist_push(&l, path);
-            app_add_paths(l, how);
+            add_paths(l, how);
         }
+    } else {
+        tracklist t = {0};
+        selected_tracks(&t);
+        clear_marks();
+        add_tracks(&t, how);
+        tl_free(&t);
     }
 }
 
@@ -637,7 +714,7 @@ static void add_to_playlist(void)
 {
     tl_clear(&A.pending);
     strlist_free(&A.pending_dirs);
-    if (app_tracks()) {
+    if (app_tracks() || A.left == LEFT_LIBRARY) {
         selected_tracks(&A.pending);
     } else if (A.left == LEFT_FILES) {
         strlist l = selected_files();
@@ -658,16 +735,21 @@ static void add_to_playlist(void)
     clear_marks();
     open_menu("Add to playlist", target_chosen);
     menu_add("+ New playlist");
-    for (int i = 0; i < A.lists.n; i++)
-        if (A.lists.v[i].type == ENTRY_LIST) menu_add(A.lists.v[i].name);
-    if (A.menu.items.n > 1) A.menu.cur = 1;
+    for (int i = 0; i < A.lists.n; i++) {
+        if (A.lists.v[i].type != ENTRY_LIST) continue;
+        char name[256];
+        app_list_name(A.lists.v[i].name, name, sizeof name);
+        menu_add(name);
+        if (A.edit_path && !strcmp(A.lists.v[i].name, path_base(A.edit_path))) A.menu.cur = (int)A.menu.items.n - 1;
+    }
+    if (A.menu.items.n > 1 && !A.menu.cur) A.menu.cur = 1;
 }
 
 /* Acts on the selection, or on the current track where no list is shown. */
 static void toggle_favourite(void)
 {
     tracklist t = {0};
-    if (A.vis_full || (A.focus == FOCUS_LEFT && (A.left == LEFT_LYRICS || A.left == LEFT_PLAYLISTS))) {
+    if (A.vis_full || (!app_tracks() && A.left != LEFT_FILES)) {
         if (A.current) tl_append(&t, A.current);
     } else if (app_tracks()) {
         selected_tracks(&t);
@@ -713,22 +795,23 @@ static void activate(void)
 {
     int i = view_index(app_view());
     if (i < 0) return;
-    if (A.focus == FOCUS_QUEUE) {
-        app_play(A.queue.v[i], 0, true);
+    if (A.focus == FOCUS_RIGHT) {
+        if (!A.list_shown) app_play(A.queue.v[i], 0, true);
+        else if (A.edit_auto) app_play_auto(A.edit_auto, i);
+        else app_load_playlist(A.edit_path, i);
     } else if (A.left == LEFT_PLAYLISTS) {
         char *path = cursor_list();
         if (path) app_load_playlist(path, 0);
         else app_play_auto(cursor_auto(), 0);
         free(path);
-    } else if (A.left == LEFT_EDIT) {
-        if (A.edit_auto) app_play_auto(A.edit_auto, i);
-        else app_load_playlist(A.edit_path, i);
     } else if (A.left == LEFT_LYRICS) {
         A.lyrics_moved = 0;
         if (A.lyrics.synced) app_seek_to(A.lyrics.v[i].time);
-    } else if (A.left == LEFT_SEARCH || A.left == LEFT_RADIO) {
+    } else if (app_tracks()) {
         track *t = app_tracks()->v[i];
         play_now(t->path, t);
+    } else if (A.left == LEFT_LIBRARY) {
+        app_library_enter(&A.groups.v[i]);
     } else {
         const entry *e = &A.files.v[i];
         if (e->type == ENTRY_UP) {
@@ -747,6 +830,13 @@ static void activate(void)
     }
 }
 
+/* The artists, albums, files and folders that can be marked. */
+static entry *markable(int i)
+{
+    entries *l = A.left == LEFT_FILES ? &A.files : A.left == LEFT_LIBRARY ? &A.groups : NULL;
+    return l && l->v[i].type != ENTRY_UP && l->v[i].type != ENTRY_ALL ? &l->v[i] : NULL;
+}
+
 static void toggle_mark(void)
 {
     view *v = app_view();
@@ -754,7 +844,7 @@ static void toggle_mark(void)
     tracklist *l = app_tracks();
     if (i < 0) return;
     if (l) l->v[i]->marked = !l->v[i]->marked;
-    else if (A.left == LEFT_FILES && A.files.v[i].type != ENTRY_UP) A.files.v[i].marked = !A.files.v[i].marked;
+    else if (markable(i)) markable(i)->marked = !markable(i)->marked;
     if (v->cur < v->n - 1) v->cur++;
 }
 
@@ -762,11 +852,10 @@ static void mark_all(void)
 {
     view *v = app_view();
     tracklist *l = app_tracks();
-    if (!l && A.left != LEFT_FILES) return;
     for (int k = 0; k < v->n; k++) { /* only what the filter shows */
         int i = v->map[k];
         if (l) l->v[i]->marked = true;
-        else if (A.files.v[i].type != ENTRY_UP) A.files.v[i].marked = true;
+        else if (markable(i)) markable(i)->marked = true;
     }
 }
 
@@ -775,7 +864,7 @@ static void move_selection(int dir)
     tracklist *l = app_tracks();
     view *v = app_view();
     int i = view_index(v);
-    if (!l || i < 0 || l == &A.found || l == &A.radio || (l == &A.edit && A.edit_auto)) return;
+    if (!l || i < 0 || l != app_right() || (l == &A.edit && A.edit_auto)) return;
     if (v->filter[0]) {
         toast("Clear the filter (Esc) before moving tracks");
         return;
@@ -803,23 +892,29 @@ static void clear_list(void)
     toast("Cleared, press u to undo");
 }
 
+/* Works from the left panel too, because what is added there appears at the right. */
 static void undo(bool redo)
 {
-    tracklist *l = app_tracks();
-    if (!l) return;
+    tracklist *l = app_right();
+    if (l == &A.edit && A.edit_auto) {
+        toast("This list makes itself");
+        return;
+    }
     if (!(redo ? tl_redo(l) : tl_undo(l))) {
         toast("Nothing to %s", redo ? "redo" : "undo");
         return;
     }
     if (l == &A.queue) A.gone_at = MIN(A.gone_at, l->n);
     app_edit_end(l);
+    toast(redo ? "Redone" : "Undone");
 }
 
 static void show_current(void)
 {
     int i = tl_index(&A.queue, A.current);
     if (i < 0) return;
-    A.focus = FOCUS_QUEUE;
+    A.focus = FOCUS_RIGHT;
+    A.list_shown = false;
     if (A.queue_view.filter[0]) {
         A.queue_view.filter[0] = 0;
         A.queue_view.stale = true;
@@ -882,7 +977,7 @@ static bool global_key(const event *ev)
     case 'q': case CTRL('c'): A.quit = true; break;
     case CTRL('l'): scr_invalidate(); break;
     case CTRL('z'): term_suspend(); break;
-    case '1': case '2': case '3': case '4': case '5': case '6': case '7': show_tab((int)ev->key - '1'); break;
+    case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': show_tab((int)ev->key - '1'); break;
     case 'F': show_tab(4); break;
     case 'y': show_tab(5); break;
     case KEY_ESC: escape(); break;
@@ -906,6 +1001,10 @@ static void files_key(uint32_t key)
     case 'A': app_play_folder(i); break;
     case 'L': app_set_library(A.dir); break;
     case '~': app_open_dir("~", NULL); break;
+    case 'N':
+        A.file_names = !A.file_names;
+        toast("Files: %s", A.file_names ? "names" : "titles");
+        break;
     case '.': {
         char *keep = i >= 0 ? xstrdup(A.files.v[i].name) : NULL;
         A.show_hidden = !A.show_hidden;
@@ -924,20 +1023,21 @@ static void playlists_key(uint32_t key)
     case KEY_RIGHT: case 'l':
         if (path) app_edit_playlist(path);
         else if (cursor_auto()) app_open_auto(cursor_auto());
+        if (A.list_shown) A.focus = FOCUS_RIGHT;
         break;
     case 'N': open_prompt("New playlist:", "", create_list); break;
     case 'R':
         if (path) {
             char name[256];
-            const char *b = path_base(path), *e = path_ext(b);
-            snprintf(name, sizeof name, "%.*s", (int)(*e ? (size_t)(e - b - 1) : strlen(b)), b);
+            app_list_name(path, name, sizeof name);
             open_prompt("Rename to:", name, rename_list);
         }
         break;
     case 'd': case KEY_DELETE:
         if (path) {
-            char title[64];
-            snprintf(title, sizeof title, "Delete %.50s?", path_base(path));
+            char title[64], name[256];
+            app_list_name(path, name, sizeof name);
+            snprintf(title, sizeof title, "Delete %.50s?", name);
             open_menu(title, delete_answer);
             menu_add("Keep it");
             menu_add("Delete the playlist (music files stay)");
@@ -948,20 +1048,44 @@ static void playlists_key(uint32_t key)
     free(path);
 }
 
+static void library_key(uint32_t key)
+{
+    int i = view_index(&A.groups_view);
+    switch (key) {
+    case KEY_LEFT: case KEY_BACKSPACE: case 'h': app_library_up(); break;
+    case KEY_RIGHT: case 'l': if (i >= 0 && A.groups.v[i].type != ENTRY_UP) activate(); break;
+    case 'A': {
+        tracklist t = {0};
+        selected_tracks(&t);
+        clear_marks();
+        app_play_tracks(&t, 0);
+        tl_free(&t);
+        break;
+    }
+    default: break;
+    }
+}
+
 /* Keys that would change the list. */
 static bool is_edit_key(uint32_t key)
 {
     switch (key) {
-    case 'd': case KEY_DELETE: case 'J': case 'K': case 'S': case 'C': case 'u': case 'U': case CTRL('r'): return true;
+    case 'd': case KEY_DELETE: case 'J': case 'K': case 'S': case 'C': return true;
     default: return false;
     }
 }
 
 static void tracks_key(uint32_t key)
 {
-    bool queue = A.focus == FOCUS_QUEUE;
-    if (!queue && (A.left == LEFT_SEARCH || A.left == LEFT_RADIO)) { /* results cannot be edited */
-        if (key == KEY_LEFT || key == 'h' || key == KEY_BACKSPACE) A.left = LEFT_FILES;
+    bool queue = !A.list_shown;
+    if (A.focus == FOCUS_LEFT) { /* results cannot be edited */
+        bool back = key == KEY_LEFT || key == 'h' || key == KEY_BACKSPACE;
+        if (A.left == LEFT_LIBRARY) {
+            if (back) app_library_up();
+            else if (key == 'A') app_play_tracks(&A.songs, view_index(&A.songs_view));
+        } else if (back) {
+            A.left = LEFT_FILES;
+        }
         return;
     }
     if (!queue && A.edit_auto && is_edit_key(key)) {
@@ -979,7 +1103,7 @@ static void tracks_key(uint32_t key)
     switch (key) {
     case KEY_LEFT: case 'h':
         if (queue) app_seek_by(-5);
-        else app_close_edit();
+        else A.focus = FOCUS_LEFT;
         break;
     case KEY_BACKSPACE:
         if (!queue) app_close_edit();
@@ -992,8 +1116,6 @@ static void tracks_key(uint32_t key)
     case 'K': move_selection(-1); break;
     case 'S': open_sort_menu(); break;
     case 'C': clear_list(); break;
-    case 'u': undo(false); break;
-    case 'U': case CTRL('r'): undo(true); break;
     default: break;
     }
 }
@@ -1001,7 +1123,7 @@ static void tracks_key(uint32_t key)
 static void main_key(const event *ev)
 {
     view *v = app_view();
-    int page = MAX((A.focus == FOCUS_QUEUE ? A.hit.queue.h : A.hit.left.h) - 1, 1);
+    int page = MAX((A.focus == FOCUS_RIGHT ? A.hit.right.h : A.hit.left.h) - 1, 1);
     if (ev->mods & (MOD_SHIFT | MOD_ALT) && (ev->key == KEY_UP || ev->key == KEY_DOWN)) {
         move_selection(ev->key == KEY_UP ? -1 : 1);
         return;
@@ -1017,7 +1139,7 @@ static void main_key(const event *ev)
     }
     if (global_key(ev)) return;
     switch (ev->key) {
-    case KEY_TAB: A.focus = A.focus == FOCUS_LEFT ? FOCUS_QUEUE : FOCUS_LEFT; return;
+    case KEY_TAB: A.focus = A.focus == FOCUS_LEFT ? FOCUS_RIGHT : FOCUS_LEFT; return;
     case KEY_UP: case 'k': v->cur = MAX(v->cur - 1, 0); return;
     case KEY_DOWN: case 'j': v->cur = MIN(v->cur + 1, MAX(v->n - 1, 0)); return;
     case KEY_PGUP: case CTRL('b'): v->cur = MAX(v->cur - page, 0); return;
@@ -1031,6 +1153,13 @@ static void main_key(const event *ev)
     case 'x': case KEY_INSERT: toggle_mark(); return;
     case CTRL('a'): mark_all(); return;
     case 'c': show_current(); return;
+    case 'u': undo(false); return;
+    case 'U': case CTRL('r'): undo(true); return;
+    case 'O': swap_right(); return;
+    case 'H':
+        A.headings = !A.headings;
+        toast("Album names above the tracks: %s", A.headings ? "on" : "off");
+        return;
     case 'w':
         if (A.queue.n) open_prompt("Save the queue as:", "", save_queue_named);
         else toast("The queue is empty");
@@ -1054,6 +1183,7 @@ static void main_key(const event *ev)
     if (app_tracks()) tracks_key(ev->key);
     else if (A.left == LEFT_FILES) files_key(ev->key);
     else if (A.left == LEFT_PLAYLISTS) playlists_key(ev->key);
+    else if (A.left == LEFT_LIBRARY) library_key(ev->key);
     else if (ev->key == KEY_LEFT || ev->key == 'h' || ev->key == KEY_BACKSPACE) A.left = LEFT_FILES;
 }
 
@@ -1139,12 +1269,17 @@ static void main_press(const event *ev, bool drag)
         if (twice) A.vis_full = !A.vis_full;
         return;
     }
-    bool left = within(A.hit.left, x, y), queue = within(A.hit.queue, x, y);
-    if (!left && !queue) return;
-    A.focus = left ? FOCUS_LEFT : FOCUS_QUEUE;
+    for (int i = 0; i < 2; i++)
+        if (within(A.hit.right_tabs[i], x, y)) {
+            A.focus = FOCUS_RIGHT;
+            A.list_shown = i == 1;
+            return;
+        }
+    bool left = within(A.hit.left, x, y), right = within(A.hit.right, x, y);
+    if (!left && !right) return;
+    A.focus = left ? FOCUS_LEFT : FOCUS_RIGHT;
     view *v = app_view();
-    int row = v->top + y - (left ? A.hit.left.y : A.hit.queue.y);
-    if (left && A.left == LEFT_LYRICS) row = y - A.hit.left.y < (int)LEN(A.hit.lyric_rows) ? A.hit.lyric_rows[y - A.hit.left.y] : -1;
+    int line = y - (left ? A.hit.left.y : A.hit.right.y), row = line < MAX_ROWS ? A.hit.rows[right][line] : -1;
     if (row < 0 || row >= v->n) return;
     v->cur = row;
     if (ev->mods & MOD_CTRL) toggle_mark();
@@ -1184,9 +1319,9 @@ static void mouse(const event *ev)
     } else if (A.modal == MODAL_NONE) {
         if (ev->type != EV_WHEEL) {
             main_press(ev, ev->type == EV_DRAG);
-        } else if (within(A.hit.left, x, y) || within(A.hit.queue, x, y)) {
+        } else if (within(A.hit.left, x, y) || within(A.hit.right, x, y)) {
             focus_side keep = A.focus;
-            A.focus = within(A.hit.left, x, y) ? FOCUS_LEFT : FOCUS_QUEUE;
+            A.focus = within(A.hit.left, x, y) ? FOCUS_LEFT : FOCUS_RIGHT;
             view *v = app_view();
             A.focus = keep;
             v->cur = CLAMP(v->cur + ev->delta * 3, 0, MAX(v->n - 1, 0));

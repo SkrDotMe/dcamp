@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -11,8 +12,10 @@
 #include "tags.h"
 #include "worker.h"
 
-#define CACHE_MAGIC "dcamp-library-2"
-#define CACHE_FIELDS 10
+#define CACHE_MAGIC "dcamp-library-3"
+#define CACHE_FIELDS 13
+#define OLD_MAGIC "dcamp-library-2" /* without the last three fields */
+#define OLD_FIELDS 10
 #define TOGETHER_NS ((int64_t)3600 * 1000000000) /* files added within an hour belong together */
 #define CACHE_MAX ((size_t)512 << 20)
 #define PUBLISH_NS 1000000000u /* how often a running scan shows its progress */
@@ -20,9 +23,10 @@
 /* Immutable once it has been published. */
 typedef struct {
     _Atomic int refs;
-    char *path, *title, *artist, *album;
+    char *path, *title, *artist, *album, *album_artist;
     char *fold; /* case-folded text that is searched */
-    int number;
+    char *by, *on; /* case-folded main artist and album, "" if unknown */
+    int number, disc, year;
     float duration;
     int64_t mtime, size; /* to notice changes */
     int64_t added;       /* when a scan found it, or mtime if it was the first */
@@ -34,6 +38,10 @@ typedef struct {
     song **v;
     size_t n, tagged;
     bool scanning;
+    /* only in published ones */
+    song **order; /* by artist and album */
+    library_group *artists, *albums; /* the artists own their names */
+    size_t nartists, nalbums;
 } catalog;
 
 static struct {
@@ -65,7 +73,10 @@ static void song_unref(song *s)
     free(s->title);
     free(s->artist);
     free(s->album);
+    free(s->album_artist);
     free(s->fold);
+    free(s->by);
+    free(s->on);
     free(s);
 }
 
@@ -78,6 +89,10 @@ static song *song_ref(song *s)
 static void catalog_clear(catalog *c)
 {
     for (size_t i = 0; i < c->n; i++) song_unref(c->v[i]);
+    for (size_t i = 0; i < c->nartists; i++) free((char *)c->artists[i].artist);
+    free(c->artists);
+    free(c->albums);
+    free(c->order);
     free(c->v);
     *c = (catalog){0};
 }
@@ -97,11 +112,42 @@ static song *song_new(const char *path)
     return s;
 }
 
+/* Length of the name without a guest: "Kaiku feat. Aurora" is by Kaiku. */
+static size_t main_artist(const char *s)
+{
+    static const char *const guest[] = {"feat.", "feat ", "ft.", "ft ", "featuring "};
+    for (const char *p = s; (p = strchr(p, ' ')); p++) {
+        const char *word = p + 1 + (p[1] == '(' || p[1] == '[');
+        for (size_t i = 0; i < LEN(guest) && p > s; i++)
+            if (!strncasecmp(word, guest[i], strlen(guest[i]))) return (size_t)(p - s);
+    }
+    return strlen(s);
+}
+
+/* The artist that the song is listed under; owned. */
+static char *listed_artist(const song *s)
+{
+    return s->album_artist ? xstrdup(s->album_artist) : xstrndup(s->artist ? s->artist : "", s->artist ? main_artist(s->artist) : 0);
+}
+
+static char *fold_text(const char *s)
+{
+    buf b = {0};
+    str_fold(&b, s);
+    return b.p ? b.p : xstrdup("");
+}
+
 /* Lines keep a search word from matching across two fields. */
 static void song_index(song *s, const char *root)
 {
     buf b = {0};
-    const char *const parts[] = {s->artist, s->album, s->title, below(s->path, root)};
+    const char *const parts[] = {s->artist, s->album, s->title, s->album_artist, below(s->path, root)};
+    char *by = listed_artist(s);
+    free(s->by);
+    free(s->on);
+    s->by = fold_text(by);
+    s->on = fold_text(s->album ? s->album : "");
+    free(by);
     for (size_t i = 0; i < LEN(parts); i++) {
         if (!parts[i]) continue;
         str_fold(&b, parts[i]);
@@ -118,7 +164,10 @@ static void song_read_tags(song *s)
     s->title = t.title;
     s->artist = t.artist;
     s->album = t.album;
+    s->album_artist = t.album_artist;
     s->number = t.track;
+    s->disc = t.disc;
+    s->year = t.year;
     s->duration = t.duration;
     s->playable = t.playable;
     s->tagged = true;
@@ -135,7 +184,8 @@ static char *cache_path(void)
 }
 
 /* The file is a sequence of NUL-terminated strings: the magic, the folder if
- * it has been scanned completely, and CACHE_FIELDS per song. */
+ * it has been scanned completely, and CACHE_FIELDS per song. Songs of an older
+ * version are read again, but it is remembered when they were added. */
 static void cache_load(catalog *c)
 {
     L.complete = false;
@@ -144,20 +194,21 @@ static void cache_load(catalog *c)
     free(path);
     if (!text) return;
     const char *p = text, *end = text + len;
-    if (len > sizeof CACHE_MAGIC && !strcmp(p, CACHE_MAGIC)) {
+    bool old = len > sizeof OLD_MAGIC && !strcmp(p, OLD_MAGIC);
+    if (old || (len > sizeof CACHE_MAGIC && !strcmp(p, CACHE_MAGIC))) {
         p += sizeof CACHE_MAGIC;
         L.complete = !strcmp(p, L.root); /* the buffer ends with a NUL */
         p = MIN(p + strlen(p) + 1, end);
         for (;;) {
-            const char *f[CACHE_FIELDS];
-            int k = 0;
-            for (; k < CACHE_FIELDS && p < end; k++) {
+            const char *f[CACHE_FIELDS] = {[OLD_FIELDS] = "", "", ""};
+            int k = 0, fields = old ? OLD_FIELDS : CACHE_FIELDS;
+            for (; k < fields && p < end; k++) {
                 const char *z = memchr(p, 0, (size_t)(end - p));
                 if (!z) break;
                 f[k] = p;
                 p = z + 1;
             }
-            if (k < CACHE_FIELDS) break;
+            if (k < fields) break;
             song *s = song_new(f[0]);
             s->mtime = strtoll(f[1], NULL, 10);
             s->size = strtoll(f[2], NULL, 10);
@@ -169,7 +220,10 @@ static void cache_load(catalog *c)
             if (*f[7]) s->artist = xstrdup(f[7]);
             if (*f[8]) s->album = xstrdup(f[8]);
             s->added = strtoll(f[9], NULL, 10);
-            s->tagged = true;
+            if (*f[10]) s->album_artist = xstrdup(f[10]);
+            s->disc = atoi(f[11]);
+            s->year = atoi(f[12]);
+            s->tagged = !old && f[3][0] != '?';
             if (c->n == cap) c->v = xrealloc(c->v, (cap = cap ? cap * 2 : 1024) * sizeof *c->v);
             c->v[c->n++] = s;
         }
@@ -185,18 +239,133 @@ static void cache_save(const catalog *c)
     buf_add(&b, root, strlen(root) + 1);
     for (size_t i = 0; i < c->n; i++) {
         const song *s = c->v[i];
-        if (!s->tagged) continue;
         buf_add(&b, s->path, strlen(s->path) + 1);
-        buf_printf(&b, "%lld%c%lld%c%d%c%d%c%.2f%c", (long long)s->mtime, 0, (long long)s->size, 0, s->playable, 0,
-                   s->number, 0, (double)s->duration, 0);
+        buf_printf(&b, "%lld%c%lld%c%c%c%d%c%.2f%c", (long long)s->mtime, 0, (long long)s->size, 0,
+                   s->tagged ? '0' + s->playable : '?', 0, s->number, 0, (double)s->duration, 0);
         const char *const text[] = {s->title, s->artist, s->album};
         for (size_t k = 0; k < LEN(text); k++) buf_add(&b, text[k] ? text[k] : "", text[k] ? strlen(text[k]) + 1 : 1);
-        buf_printf(&b, "%lld%c", (long long)s->added, 0);
+        buf_printf(&b, "%lld%c%s%c%d%c%d%c", (long long)s->added, 0, s->album_artist ? s->album_artist : "", 0, s->disc, 0, s->year, 0);
     }
     char *path = cache_path();
     write_file(path, b.p, b.n); /* losing it only costs time */
     free(path);
     free(b.p);
+}
+
+/* --------------------------------------------------- artists and albums --- */
+
+typedef struct {
+    song *s;
+    const char *by;      /* folded artist, as s->by, or that of the whole album */
+    const song *name;    /* that spells the artist, NULL for various ones */
+} row;
+
+static bool same_folder(const char *a, const char *b)
+{
+    size_t n = (size_t)(path_base(a) - a);
+    return n == (size_t)(path_base(b) - b) && !memcmp(a, b, n);
+}
+
+static int by_album_then_artist(const void *pa, const void *pb)
+{
+    const song *a = ((const row *)pa)->s, *b = ((const row *)pb)->s;
+    if (!a->album_artist != !b->album_artist) return a->album_artist ? 1 : -1;
+    int c = strcmp(a->on, b->on);
+    return c ? c : strcmp(a->by, b->by);
+}
+
+/* Finds one artist for the songs of an album in one folder, if the files do not
+ * tell the album artist. Guests join the artist whose name theirs begins with;
+ * three artists of whom none has more than half of the songs are various ones. */
+static void unite_album(row *v, size_t n)
+{
+    size_t artists = 0, most = 0, leader = 0;
+    for (size_t i = 0, k; i < n; i = k, artists++) {
+        for (k = i + 1; k < n && !strcmp(v[i].by, v[k].by);) k++;
+        if (k - i > most) most = k - i, leader = i;
+    }
+    bool various = artists >= 3 && most * 2 <= n;
+    const char *by = various ? "various artists" : v[leader].by;
+    const song *name = various ? NULL : v[leader].s;
+    size_t len = strlen(by);
+    for (size_t i = 0; i < n && *by; i++) {
+        const char *c = v[i].by;
+        if (!various && (most < 2 || strncmp(c, by, len) || (c[len] && c[len] != ' ' && c[len] != ',' && c[len] != ';'))) continue;
+        v[i].by = by;
+        v[i].name = name;
+    }
+}
+
+static const char *skip_the(const char *s) { return !strncmp(s, "the ", 4) && s[4] ? s + 4 : s; }
+
+/* Unknown names, which are empty, come last. */
+static int cmp_names(const char *a, const char *b)
+{
+    if (!*a || !*b) return !*a - !*b;
+    int c = natural_cmp(skip_the(a), skip_the(b));
+    return c ? c : strcmp(a, b);
+}
+
+static int by_group(const void *pa, const void *pb)
+{
+    const row *ra = pa, *rb = pb;
+    const song *a = ra->s, *b = rb->s;
+    int c = cmp_names(ra->by, rb->by);
+    if (!c) c = cmp_names(a->on, b->on);
+    if (!c) c = (a->disc > b->disc) - (a->disc < b->disc);
+    if (!c && same_folder(a->path, b->path)) c = (a->number > b->number) - (a->number < b->number);
+    return c ? c : natural_cmp(a->path, b->path);
+}
+
+static int by_year(const void *pa, const void *pb)
+{
+    const library_group *a = pa, *b = pb;
+    if (!*a->album != !*b->album) return *a->album ? -1 : 1;
+    if (a->year != b->year) return !a->year || !b->year ? !a->year - !b->year : a->year - b->year;
+    int c = natural_cmp(a->album, b->album);
+    return c ? c : (a->first > b->first) - (a->first < b->first);
+}
+
+static void group_songs(catalog *c)
+{
+    size_t n = 0;
+    row *v = xmalloc(c->n * sizeof *v);
+    for (size_t i = 0; i < c->n; i++)
+        if (c->v[i]->tagged && c->v[i]->playable) v[n++] = (row){c->v[i], c->v[i]->by, c->v[i]};
+    for (size_t i = 0, k; i < n; i = k) { /* a scan finds the songs of a folder together */
+        for (k = i + 1; k < n && same_folder(v[i].s->path, v[k].s->path);) k++;
+        qsort(v + i, k - i, sizeof *v, by_album_then_artist);
+        for (size_t a = i, b; a < k && !v[a].s->album_artist; a = b) {
+            for (b = a + 1; b < k && !v[b].s->album_artist && !strcmp(v[a].s->on, v[b].s->on);) b++;
+            if (*v[a].s->on) unite_album(v + a, b - a);
+        }
+    }
+    if (n) qsort(v, n, sizeof *v, by_group);
+
+    c->order = xmalloc(n * sizeof *c->order);
+    c->artists = xmalloc(n * sizeof *c->artists);
+    c->albums = xmalloc(n * sizeof *c->albums);
+    for (size_t i = 0; i < n; i++) {
+        song *s = c->order[i] = v[i].s;
+        bool artist = !i || strcmp(v[i].by, v[i - 1].by);
+        if (artist)
+            c->artists[c->nartists++] = (library_group){
+                .artist = v[i].name ? listed_artist(v[i].name) : xstrdup(LIBRARY_VARIOUS), .first = c->nalbums};
+        library_group *by = &c->artists[c->nartists - 1];
+        if (artist || strcmp(s->on, v[i - 1].s->on)) {
+            c->albums[c->nalbums++] = (library_group){.artist = by->artist, .album = s->album ? s->album : "", .first = i};
+            by->albums++;
+        }
+        library_group *on = &c->albums[c->nalbums - 1];
+        by->tracks++;
+        on->tracks++;
+        by->duration += (double)s->duration;
+        on->duration += (double)s->duration;
+        if (!on->year) on->year = s->year;
+    }
+    for (size_t i = 0; i < c->nartists; i++)
+        qsort(c->albums + c->artists[i].first, (size_t)c->artists[i].albums, sizeof *c->albums, by_year);
+    free(v);
 }
 
 /* ------------------------------------------------------------ scanning --- */
@@ -206,7 +375,6 @@ typedef struct {
     uint32_t *slot; /* index + 1, 0 if free */
     size_t mask;
 } path_map;
-
 
 static path_map map_build(const catalog *c)
 {
@@ -235,7 +403,7 @@ static void catalog_free(catalog *c)
     free(c);
 }
 
-/* Hands a copy of the list to the UI thread; the songs are shared. */
+/* Hands a sorted copy of the list to the UI thread; the songs are shared. */
 static void publish(const catalog *c, bool scanning)
 {
     catalog *copy = xcalloc(1, sizeof *copy);
@@ -246,6 +414,7 @@ static void publish(const catalog *c, bool scanning)
     }
     copy->n = c->n;
     copy->scanning = scanning;
+    group_songs(copy);
     pthread_mutex_lock(&L.mx);
     catalog *unseen = L.fresh;
     L.fresh = copy;
@@ -450,10 +619,26 @@ static int by_path(const void *a, const void *b)
     return natural_cmp((*(song *const *)a)->path, (*(song *const *)b)->path);
 }
 
-static bool same_folder(const char *a, const char *b)
+size_t library_artists(const library_group **out)
 {
-    size_t n = (size_t)(path_base(a) - a);
-    return n == (size_t)(path_base(b) - b) && !memcmp(a, b, n);
+    *out = L.shown ? L.shown->artists : NULL;
+    return L.shown ? L.shown->nartists : 0;
+}
+
+size_t library_albums(const library_group **out)
+{
+    *out = L.shown ? L.shown->albums : NULL;
+    return L.shown ? L.shown->nalbums : 0;
+}
+
+void library_tracks(const char *artist, const char *album, tracklist *out)
+{
+    const catalog *c = L.shown;
+    for (size_t i = 0; c && i < c->nalbums; i++) {
+        const library_group *g = &c->albums[i];
+        if ((artist && strcmp(g->artist, artist)) || (album && strcmp(g->album, album))) continue;
+        for (int k = 0; k < g->tracks; k++) append_song(out, c->order[g->first + (size_t)k]);
+    }
 }
 
 void library_recent(tracklist *out, int max)

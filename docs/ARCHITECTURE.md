@@ -7,7 +7,7 @@
 | UI (main)      | input, all application state, drawing         | `poll()`                  |
 | Decoder        | opens files and stations, decodes, owns the sound device | condition variable, network |
 | Audio callback | equalizes and copies samples from the ring buffer | never                 |
-| Worker         | walks folders, reads tags and lyrics          | condition variable        |
+| Worker         | walks folders, reads tags and lyrics, counts tracks | condition variable        |
 | Library        | keeps the search index up to date             | condition variable        |
 | Stations       | one search in the station directory, then ends | network                  |
 
@@ -145,8 +145,25 @@ thread without holding a lock. Each song has one case-folded string of all its
 fields, and a query matches when every word occurs in it. The index is stored in
 `~/.cache/dcamp/library` and can be deleted at any time.
 
-Scanning starts when the search or "Recently added" is opened, not at program
+Each catalog also has its songs sorted by artist, album, disc and number, which the
+library thread does before publishing. `library_artists()` and `library_albums()` return
+groups that point into that order. They are only valid until the next catalog arrives, so
+the interface remembers names and not positions. Before sorting, `unite_album()` finds one
+artist for the songs of an album whose files do not tell the album artist.
+
+Scanning starts when the search, the artists or "Recently added" is opened, not at program
 start.
+
+## Panels
+
+The left panel shows one of several lists, and the right one the queue or the open
+playlist (`A.list_shown`). `app_right()` is the list that is shown there and `app_target()`
+the playlist that `a` adds to, if it is a playlist. Every change of a list is wrapped in
+`app_edit_begin()` and `app_edit_end()`, which make it undoable and save a playlist.
+
+Tags are read and tracks counted only for the rows that have been on the screen. Counting a
+folder is the least urgent work of the worker and stops after 20,000 directory entries or
+0.15 seconds, because the folder may be anything, even `/`.
 
 ## Control from outside
 

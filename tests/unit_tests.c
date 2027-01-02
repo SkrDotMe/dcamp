@@ -22,6 +22,7 @@
 #include "fft.h"
 #include "library.h"
 #include "lyrics.h"
+#include "app.h"
 #include "player.h"
 #include "playlist.h"
 #include "sound.h"
@@ -187,6 +188,12 @@ static void test_playlist_files(void)
     CHECK(playlist_save(&l, path));
     CHECK(playlist_load(&again, path) && again.n == 3 && !strcmp(again.v[1]->path, "/x/a b.opus"));
     CHECK(!playlist_load(&again, "/nonexistent/file.m3u"));
+    int tracks;
+    double secs;
+    CHECK(playlist_summary(path, &tracks, &secs) && tracks == 3 && secs == 0); /* not all are known */
+    for (int i = 0; i < l.n; i++) l.v[i]->duration = 100;
+    CHECK(playlist_save(&l, path) && playlist_summary(path, &tracks, &secs) && tracks == 3 && secs == 300);
+    CHECK(!playlist_summary("/nonexistent/file.m3u", &tracks, &secs));
     tl_free(&l);
     tl_free(&again);
     free(want);
@@ -647,6 +654,193 @@ static void test_library(void)
     unlink(b), unlink(c), unlink(bad), unlink(file);
     rmdir(cdir), rmdir(cache), rmdir(sub), rmdir(music);
     free(music), free(sub), free(cache), free(a), free(b), free(c), free(bad), free(file), free(cdir);
+}
+
+/* A silent MP3 with tags. The fields after the title are "TPE1", "Name", ... */
+static void tagged_mp3(const char *name, const char *title, const char *const *fields)
+{
+    buf frames = {0}, tail = {0}, text = {0};
+    for (const char *const *f = (const char *const[]){"TIT2", title, NULL}; f; f = f == fields ? NULL : fields)
+        for (const char *const *k = f; k[0]; k += 2) {
+            text.n = 0;
+            buf_add(&text, "\3", 1);
+            buf_str(&text, k[1]);
+            id3_text(&frames, k[0], text.p, text.n);
+        }
+    uint8_t frame[417] = {0xff, 0xfb, 0x90, 0};
+    for (int i = 0; i < 77; i++) buf_add(&tail, frame, sizeof frame); /* two seconds */
+    char *path = path_join(dir, name), *in = path_dir(path);
+    CHECK(mkdir_p(in));
+    write_mp3(path, &frames, &tail);
+    free(in), free(path), free(frames.p), free(tail.p), free(text.p);
+}
+#define MP3(name, title, ...) tagged_mp3(name, title, (const char *const[]){__VA_ARGS__, NULL})
+
+static void remove_tree(const char *name)
+{
+    char *cmd = xasprintf("rm -rf '%s/%s'", dir, name);
+    CHECK(system(cmd) == 0);
+    free(cmd);
+}
+
+/* "Artist: album year tracks, ..." of every artist. */
+static void expect_groups(const char *want)
+{
+    const library_group *by, *on;
+    size_t n = library_artists(&by);
+    buf b = {0};
+    library_albums(&on);
+    for (size_t i = 0; i < n; i++) {
+        buf_printf(&b, "%s%s:", i ? "; " : "", by[i].artist);
+        int sum = 0;
+        for (int k = 0; k < by[i].albums; k++) {
+            const library_group *g = &on[by[i].first + (size_t)k];
+            CHECK(!strcmp(g->artist, by[i].artist) && fabs(g->duration - 2.0 * g->tracks) < 0.1);
+            buf_printf(&b, "%s %s %d %d", k ? "," : "", g->album, g->year, g->tracks);
+            sum += g->tracks;
+        }
+        CHECK(sum == by[i].tracks);
+    }
+    if (!b.p || strcmp(b.p, want)) printf("  got  %s\n  want %s\n", b.p ? b.p : "", want);
+    CHECK(b.p && !strcmp(b.p, want));
+    free(b.p);
+}
+
+static void expect_tracks(const char *artist, const char *album, const char *want)
+{
+    tracklist l = {0};
+    library_tracks(artist, album, &l);
+    expect(&l, want);
+    tl_free(&l);
+}
+
+static void key(uint32_t k) { input_event(&(event){.type = EV_KEY, .key = k}), app_sync_views(); }
+
+/* The open playlist at the right is where the left panel adds to. */
+static void test_side_by_side(const char *music)
+{
+    char *data = path_join(dir, "data"), *state = path_join(dir, "state"), *one = path_join(music, "b/1.mp3");
+    setenv("XDG_DATA_HOME", data, 1);
+    setenv("XDG_STATE_HOME", state, 1);
+    worker_init();
+    app_init();
+    A.library = xstrdup(music);
+    app_open_dir(one, NULL); /* not a folder */
+    CHECK(!A.dir);
+    char *folder = path_join(music, "b");
+    app_open_dir(folder, NULL);
+    CHECK(A.files.n == 4 && A.files.v[1].t && !strcmp(A.files.v[1].t->path, one));
+    app_reload_lists(NULL);
+    CHECK(!app_list_open() && app_right() == &A.queue);
+
+    key('2'), key('N');
+    input_event(&(event){.type = EV_PASTE, .text = "Evening"});
+    key(KEY_ENTER);
+    CHECK(app_target() && !strcmp(path_base(app_target()), "Evening.m3u8") && A.focus == FOCUS_LEFT);
+    key('1'), key(KEY_DOWN), key('x'), key('x'), key('a');
+    CHECK(A.edit.n == 2 && !A.queue.n && app_in_target(one) && !app_in_target(folder));
+    CHECK(A.lists.v[A.lists.n - 1].count == 2);
+    key('u');
+    CHECK(!A.edit.n && !app_in_target(one));
+    key('U');
+    CHECK(A.edit.n == 2);
+    key('O'); /* the queue is at the right now */
+    CHECK(!app_target() && app_list_open() && !app_in_target(one));
+    key('O');
+
+    int tracks;
+    double secs;
+    key('8'), key(KEY_END), key('k'), key('a'); /* all of an artist, here Various artists */
+    CHECK(A.left == LEFT_LIBRARY && A.edit.n == 5);
+    CHECK(playlist_summary(A.edit_path, &tracks, &secs) && tracks == 5);
+    key('k'), key(KEY_RIGHT); /* Kaiku has one album, so its tracks follow at once */
+    CHECK(A.lib_level == LIB_TRACKS && A.songs.n == 3 && A.lib_album && !strcmp(A.lib_album, "J\xc3\xa4rvi"));
+    key(KEY_LEFT);
+    int i = view_index(&A.groups_view);
+    CHECK(A.lib_level == LIB_ARTISTS && i >= 0 && !strcmp(A.groups.v[i].name, "Kaiku"));
+    key('k'), key('k'), key(KEY_RIGHT); /* Aurora has two */
+    CHECK(A.lib_level == LIB_ALBUMS && A.groups.n == 5 && A.groups.v[1].type == ENTRY_ALL && A.groups.v[2].year == 2018);
+    key(KEY_END), key(KEY_RIGHT), key('8');
+    i = view_index(&A.groups_view);
+    CHECK(A.lib_level == LIB_ALBUMS && i == A.groups.n - 1);
+    key(KEY_HOME), key(KEY_ENTER), key(KEY_HOME), key(KEY_ENTER); /* up, and into all albums */
+    CHECK(A.lib_all && A.lib_level == LIB_ALBUMS && !strcmp(A.groups.v[1].name, "Alpha"));
+
+    key(KEY_TAB), key(KEY_END), key('d');
+    CHECK(A.focus == FOCUS_RIGHT && A.edit.n == 4);
+    key('2'), key(KEY_END), key('R');
+    input_event(&(event){.type = EV_PASTE, .text = " 2"});
+    key(KEY_ENTER); /* the open list follows its file */
+    CHECK(app_target() && !strcmp(path_base(app_target()), "Evening 2.m3u8"));
+    key('d'), key(KEY_DOWN), key(KEY_ENTER);
+    CHECK(!app_list_open() && !A.list_shown && A.lists.n == AUTO_COUNT - 1);
+    worker_shutdown();
+    app_free();
+    memset(&A, 0, sizeof A);
+    remove_tree("data");
+    free(data), free(state), free(one), free(folder);
+}
+
+static void test_artists(void)
+{
+    char *music = path_join(dir, "groups"), *cache = path_join(dir, "cache"), name[256];
+    setenv("XDG_CACHE_HOME", cache, 1);
+    MP3("groups/a/2.mp3", "Two", "TPE1", "aurora", "TALB", "Zenith", "TRCK", "1/9", "TYER", "2021");
+    MP3("groups/a/1.mp3", "One", "TPE1", "Aurora feat. Kaiku", "TALB", "zenith", "TRCK", "2", "TYER", "2021");
+    MP3("groups/a/3.mp3", "Old", "TPE1", "Aurora", "TALB", "Alpha", "TDRC", "2018-05-02");
+    MP3("groups/a/4.mp3", "No", "TPE1", "Aurora");
+    MP3("groups/b/1.mp3", "A", "TPE1", "The Aces", "TALB", "Mix");
+    MP3("groups/b/2.mp3", "B", "TPE1", "Kaiku", "TALB", "Mix");
+    MP3("groups/b/3.mp3", "C", "TPE1", "Nobody", "TALB", "Mix");
+    MP3("groups/c/CD1/5.mp3", "D", "TPE1", "Kaiku", "TPE2", "Kaiku", "TALB", "J\xc3\xa4rvi", "TRCK", "5", "TPOS", "1/2");
+    MP3("groups/c/CD2/1.mp3", "E", "TPE1", "Guest", "TPE2", "Kaiku", "TALB", "J\xc3\xa4rvi", "TRCK", "1", "TPOS", "2/2");
+    MP3("groups/c/CD2/2.mp3", "F", "TPE1", "Kaiku", "TPE2", "Kaiku", "TALB", "J\xc3\xa4rvi", "TRCK", "2", "TPOS", "2/2");
+    MP3("groups/d.mp3", "G", "TCON", "none");
+    MP3("groups/e.mp3", "H", "TPE1", "The Bell", "TALB", "Bell");
+    static const char want[] = "Aurora: Alpha 2018 1, Zenith 2021 2,  0 1; The Bell: Bell 0 1; Kaiku: J\xc3\xa4rvi 0 3; "
+                               "Various artists: Mix 0 3; :  0 1";
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    expect_groups(want);
+    expect_tracks("Aurora", "Zenith", "2.mp31.mp3"); /* by number, not by name */
+    expect_tracks("Kaiku", NULL, "5.mp31.mp32.mp3");
+    expect_tracks(LIBRARY_VARIOUS, "Mix", "1.mp32.mp33.mp3");
+    expect_tracks("", "", "d.mp3");
+    expect_tracks("Nobody", NULL, "");
+    test_side_by_side(music);
+    library_shutdown();
+
+    /* The same from the cache. */
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    expect_groups(want);
+    library_shutdown();
+
+    /* The index of version 2 has no years, but knows when a file was added. */
+    char *file = path_join(cache, APP_NAME "/library"), *song = path_join(music, "b/3.mp3");
+    struct stat st;
+    CHECK(stat(song, &st) == 0);
+    buf old = {0};
+    buf_add(&old, "dcamp-library-2", 16);
+    buf_add(&old, music, strlen(music) + 1);
+    buf_add(&old, song, strlen(song) + 1);
+    buf_printf(&old, "%lld%c%lld%c1%c7%c2.00%cOld%cOld%cOld%c%lld%c", (long long)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, 0,
+               (long long)st.st_size, 0, 0, 0, 0, 0, 0, 0, 4000000000000000000ll, 0);
+    CHECK(write_file(file, old.p, old.n));
+    library_init();
+    library_scan(music);
+    CHECK(scan_done());
+    expect_groups(want);
+    CHECK(search("old nobody", name, sizeof name) == 0 && search("nobody", name, sizeof name) == 1);
+    tracklist l = {0};
+    library_recent(&l, 1);
+    expect(&l, "3.mp3");
+    tl_free(&l);
+    library_shutdown();
+    remove_tree("groups"), remove_tree("cache");
+    free(old.p), free(song), free(file), free(music), free(cache);
 }
 
 static bool wait_for(uint32_t id, player_state state, double pos, int ms)
@@ -1350,6 +1544,7 @@ int main(void)
     test_stats();
     test_dbus();
     test_library();
+    test_artists();
     test_player();
     test_crossfade();
     test_station_lists();

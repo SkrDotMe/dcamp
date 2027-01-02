@@ -1,5 +1,5 @@
-/* Title, artist, album, track number, duration, loudness and lyrics without
- * decoding audio. */
+/* Title, artist, album, numbers, duration, loudness and lyrics without decoding
+ * audio. */
 #ifndef TAGS_H
 #define TAGS_H
 
@@ -21,7 +21,8 @@ float loudness_db(const loudness *l, gain_mode mode);
 
 typedef struct {
     char *title, *artist, *album; /* owned, NULL if absent */
-    int track;                    /* 0 if absent */
+    char *album_artist;           /* the same for all tracks of an album */
+    int track, disc, year;        /* 0 if absent */
     float duration;               /* seconds, 0 if unknown */
     loudness loud;
     bool playable;                /* false if the file is no supported audio */

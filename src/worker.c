@@ -11,12 +11,16 @@
 #include "decoder.h"
 
 #define MAX_DEPTH 48
+#define COUNT_ENTRIES 20000     /* a folder is not counted further than this */
+#define COUNT_NS 150000000u     /* or longer than this */
 
 typedef struct job {
     struct job *next;
     track *t;      /* scan or lyrics */
     bool lyrics;
     strlist paths; /* walk */
+    char *count;   /* folder */
+    unsigned version;
     int tag;
 } job;
 
@@ -31,7 +35,7 @@ static struct {
     int event_fd;
     _Atomic bool quit; /* also polled while walking */
     bool busy;
-    job_queue urgent, scans; /* the user is waiting for walks and lyrics */
+    job_queue urgent, scans, counts; /* the user is waiting for walks and lyrics */
     result *done, **done_tail;
 } W;
 
@@ -95,6 +99,39 @@ static void walk(const char *path, const parent *up, strlist *out, const _Atomic
     strlist_free(&dirs);
 }
 
+typedef struct {
+    int left; /* directory entries that may still be read */
+    uint64_t until;
+    int found;
+} census;
+
+/* Like walk(). Returns false if it had to give up. */
+static bool count_audio(const char *path, const parent *up, census *c)
+{
+    struct stat st;
+    if (stat(path, &st) || !S_ISDIR(st.st_mode)) return true;
+    parent me = {up, st.st_dev, st.st_ino, up ? up->depth + 1 : 0};
+    for (const parent *p = up; p; p = p->up)
+        if (p->dev == me.dev && p->ino == me.ino) return true;
+    DIR *d = me.depth > MAX_DEPTH ? NULL : opendir(path);
+    if (!d) return true;
+    strlist dirs = {0};
+    bool all = true;
+    for (struct dirent *e; all && (e = readdir(d));) {
+        all = --c->left > 0 && !W.quit && (c->left % 64 || now_ns() < c->until);
+        if (e->d_name[0] == '.') continue;
+        bool is_dir = e->d_type == DT_DIR;
+        char *full = is_dir || e->d_type == DT_LNK || e->d_type == DT_UNKNOWN ? path_join(path, e->d_name) : NULL;
+        if (full && !is_dir) is_dir = path_is_dir(full);
+        if (is_dir) strlist_push(&dirs, full);
+        else c->found += format_is_audio_name(e->d_name), free(full);
+    }
+    closedir(d);
+    for (size_t i = 0; all && i < dirs.n; i++) all = now_ns() < c->until && count_audio(dirs.v[i], &me, c);
+    strlist_free(&dirs);
+    return all;
+}
+
 void walk_audio(const char *path, strlist *out, const _Atomic bool *stop) { walk(path, NULL, out, stop); }
 
 /* ---------------------------------------------------------------- thread --- */
@@ -109,8 +146,17 @@ static result *run(job *j)
         else tags_read(j->t->path, &r->tags);
         return r;
     }
-    r->type = RESULT_FILES;
     r->tag = j->tag;
+    if (j->count) {
+        census c = {COUNT_ENTRIES, now_ns() + COUNT_NS, 0};
+        r->type = RESULT_COUNT;
+        r->version = j->version;
+        r->more = !count_audio(j->count, NULL, &c);
+        r->count = c.found;
+        free(j->count);
+        return r;
+    }
+    r->type = RESULT_FILES;
     for (size_t i = 0; i < j->paths.n; i++) {
         const char *p = j->paths.v[i];
         if (path_is_dir(p)) walk(p, NULL, &r->files, &W.quit);
@@ -127,12 +173,13 @@ static void *worker_main(void *arg)
     while (!W.quit) {
         job *j = dequeue(&W.urgent);
         if (!j) j = dequeue(&W.scans);
+        if (!j) j = dequeue(&W.counts);
         if (!j) {
             W.busy = false;
             pthread_cond_wait(&W.cv, &W.mx);
             continue;
         }
-        W.busy = true;
+        W.busy = !j->count;
         pthread_mutex_unlock(&W.mx);
         result *r = run(j);
         free(j);
@@ -157,6 +204,7 @@ void worker_init(void)
     W.event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     W.urgent.tail = &W.urgent.head;
     W.scans.tail = &W.scans.head;
+    W.counts.tail = &W.counts.head;
     W.done_tail = &W.done;
     pthread_create(&W.thread, NULL, worker_main, NULL);
 }
@@ -168,6 +216,7 @@ void worker_shutdown(void)
     pthread_cond_signal(&W.cv);
     pthread_mutex_unlock(&W.mx);
     pthread_join(W.thread, NULL);
+    worker_forget_counts();
     for (job *j; (j = dequeue(&W.urgent)) || (j = dequeue(&W.scans));) {
         track_unref(j->t);
         strlist_free(&j->paths);
@@ -202,6 +251,25 @@ void worker_walk(strlist paths, int tag)
     j->paths = paths;
     j->tag = tag;
     enqueue(&W.urgent, j);
+}
+
+void worker_count(char *path, unsigned version, int tag)
+{
+    job *j = xcalloc(1, sizeof *j);
+    j->count = path;
+    j->version = version;
+    j->tag = tag;
+    enqueue(&W.counts, j);
+}
+
+void worker_forget_counts(void)
+{
+    pthread_mutex_lock(&W.mx);
+    for (job *j; (j = dequeue(&W.counts));) {
+        free(j->count);
+        free(j);
+    }
+    pthread_mutex_unlock(&W.mx);
 }
 
 result *worker_take(void)

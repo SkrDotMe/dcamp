@@ -108,8 +108,15 @@ static bool match_track(const track *t, const char *f)
 
 static bool match_file(int i, const char *f)
 {
-    return A.files.v[i].type == ENTRY_UP || str_contains_fold(A.files.v[i].name, f);
+    const entry *e = &A.files.v[i];
+    return e->type == ENTRY_UP || str_contains_fold(e->name, f) || (e->t && match_track(e->t, f));
 }
+static bool match_group(int i, const char *f)
+{
+    const entry *e = &A.groups.v[i];
+    return e->type == ENTRY_UP || str_contains_fold(e->name, f) || (e->artist && str_contains_fold(e->artist, f));
+}
+static bool match_song(int i, const char *f) { return match_track(A.songs.v[i], f); }
 static bool match_list(int i, const char *f) { return str_contains_fold(A.lists.v[i].name, f); }
 static bool match_edit(int i, const char *f) { return match_track(A.edit.v[i], f); }
 static bool match_found(int i, const char *f) { return match_track(A.found.v[i], f); }
@@ -126,19 +133,61 @@ void app_sync_views(void)
     view_sync(&A.queue_view, A.queue.n, A.queue.version, match_queue);
     view_sync(&A.lyrics_view, A.lyrics.n, A.lyrics_version, match_lyrics);
     view_sync(&A.radio_view, A.radio.n, A.radio.version, match_radio);
+    view_sync(&A.groups_view, A.groups.n, A.groups.version, match_group);
+    view_sync(&A.songs_view, A.songs.n, A.songs.version, match_song);
 }
 
 view *app_view(void)
 {
-    if (A.focus == FOCUS_QUEUE) return &A.queue_view;
-    view *const left[] = {&A.files_view, &A.lists_view, &A.edit_view, &A.found_view, &A.lyrics_view, &A.radio_view};
+    if (A.focus == FOCUS_RIGHT) return A.list_shown ? &A.edit_view : &A.queue_view;
+    view *const left[] = {
+        [LEFT_FILES] = &A.files_view,   [LEFT_PLAYLISTS] = &A.lists_view, [LEFT_SEARCH] = &A.found_view,
+        [LEFT_LYRICS] = &A.lyrics_view, [LEFT_RADIO] = &A.radio_view,
+        [LEFT_LIBRARY] = A.lib_level == LIB_TRACKS ? &A.songs_view : &A.groups_view,
+    };
     return left[A.left];
 }
 
+tracklist *app_right(void) { return A.list_shown ? &A.edit : &A.queue; }
+
 tracklist *app_tracks(void)
 {
-    if (A.focus == FOCUS_QUEUE) return &A.queue;
-    return A.left == LEFT_EDIT ? &A.edit : A.left == LEFT_SEARCH ? &A.found : A.left == LEFT_RADIO ? &A.radio : NULL;
+    if (A.focus == FOCUS_RIGHT) return app_right();
+    if (A.left == LEFT_LIBRARY) return A.lib_level == LIB_TRACKS ? &A.songs : NULL;
+    return A.left == LEFT_SEARCH ? &A.found : A.left == LEFT_RADIO ? &A.radio : NULL;
+}
+
+bool app_list_open(void) { return A.edit_path || A.edit_auto; }
+const char *app_target(void) { return A.list_shown ? A.edit_path : NULL; }
+
+/* Asked for every visible row of every frame, so the paths are kept in a hash
+ * table: indexes + 1, 0 if free. */
+static struct {
+    uint32_t *slot;
+    size_t mask;
+    unsigned version; /* of A.edit */
+} target_paths;
+
+bool app_in_target(const char *path)
+{
+    const tracklist *l = &A.edit;
+    if (!app_target() || !l->n) return false;
+    if (!target_paths.slot || target_paths.version != l->version) {
+        size_t size = 16;
+        while (size < (size_t)l->n * 2) size *= 2;
+        free(target_paths.slot);
+        target_paths.slot = xcalloc(size, sizeof *target_paths.slot);
+        target_paths.mask = size - 1;
+        target_paths.version = l->version;
+        for (int i = 0; i < l->n; i++) {
+            size_t h = str_hash(l->v[i]->path) & target_paths.mask;
+            while (target_paths.slot[h]) h = (h + 1) & target_paths.mask;
+            target_paths.slot[h] = (uint32_t)i + 1;
+        }
+    }
+    for (size_t h = str_hash(path) & target_paths.mask; target_paths.slot[h]; h = (h + 1) & target_paths.mask)
+        if (!strcmp(l->v[target_paths.slot[h] - 1]->path, path)) return true;
+    return false;
 }
 
 /* ------------------------------------------------------------ playback --- */
@@ -456,16 +505,41 @@ static bool sleep_after_track(void)
 
 /* -------------------------------------------------------- list changes --- */
 
+/* Shows the length of the open playlist in the list of playlists. */
+static void count_open_list(void)
+{
+    if (!A.edit_path) return;
+    for (int i = 0; i < A.lists.n; i++) {
+        entry *e = &A.lists.v[i];
+        if (e->type != ENTRY_LIST || strcmp(e->name, path_base(A.edit_path))) continue;
+        e->count = A.edit.n;
+        e->duration = 0;
+        for (int k = 0; k < A.edit.n; k++) {
+            if (!(A.edit.v[k]->duration > 0)) {
+                e->duration = 0;
+                break;
+            }
+            e->duration += (double)A.edit.v[k]->duration;
+        }
+    }
+}
+
+static void save_open_list(void)
+{
+    A.edit_unsaved = false;
+    if (!A.edit_path) return;
+    if (!playlist_save(&A.edit, A.edit_path)) toast_error("Cannot save %s", A.edit_path);
+    for (int i = 0; i < A.edit.n; i++) A.edit_unsaved |= !(A.edit.v[i]->duration > 0) && !path_is_url(A.edit.v[i]->path);
+    count_open_list();
+}
+
 void app_edit_begin(tracklist *l) { tl_checkpoint(l); }
 
 void app_edit_end(tracklist *l)
 {
     for (int i = 0; i < l->n; i++) worker_scan(l->v[i]);
-    if (l == &A.queue) {
-        sync_next();
-    } else if (A.edit_path && !playlist_save(l, A.edit_path)) {
-        toast_error("Cannot save %s", A.edit_path);
-    }
+    if (l == &A.queue) sync_next();
+    else save_open_list();
     A.dirty = true;
 }
 
@@ -498,7 +572,7 @@ void app_add_tracks(const tracklist *src, int how)
     }
     char label[200];
     track_label(src->v[0], label, sizeof label);
-    const char *verb = how == ADD_NEXT ? "Playing next" : "Added";
+    const char *verb = how == ADD_NEXT ? "Playing next" : "Added to the queue";
     if (src->n == 1) toast("%s: %s", verb, label);
     else toast("%s: %d tracks", verb, src->n);
 }
@@ -563,18 +637,23 @@ void app_remove_selected(void)
 
 static void entries_clear(entries *e)
 {
-    for (int i = 0; i < e->n; i++) free(e->v[i].name);
+    for (int i = 0; i < e->n; i++) {
+        free(e->v[i].name);
+        free(e->v[i].artist);
+        track_unref(e->v[i].t);
+    }
     e->n = 0;
     e->version++;
 }
 
-static void entries_push(entries *e, const char *name, entry_type type)
+static entry *entries_push(entries *e, const char *name, entry_type type)
 {
     if (e->n == e->cap) {
         e->cap = e->cap ? e->cap * 2 : 64;
         e->v = xrealloc(e->v, sizeof *e->v * (size_t)e->cap);
     }
-    e->v[e->n++] = (entry){xstrdup(name), type, false};
+    e->v[e->n] = (entry){.name = xstrdup(name), .type = type, .count = -1};
+    return &e->v[e->n++];
 }
 
 static int by_type_and_name(const void *pa, const void *pb)
@@ -603,6 +682,8 @@ void app_open_dir(const char *path, const char *select)
     free(A.dir);
     A.dir = full;
     entries_clear(&A.files);
+    worker_forget_counts();
+    A.files_mixed = false;
     A.files_view.filter[0] = 0;
     A.files_view.cur = A.files_view.top = 0;
     if (strcmp(full, "/")) entries_push(&A.files, "..", ENTRY_UP);
@@ -616,7 +697,11 @@ void app_open_dir(const char *path, const char *select)
             free(p);
         }
         if (dir) entries_push(&A.files, n, ENTRY_DIR);
-        else if (format_is_audio_name(n)) entries_push(&A.files, n, ENTRY_AUDIO);
+        else if (format_is_audio_name(n)) {
+            char *p = path_join(full, n);
+            entries_push(&A.files, n, ENTRY_AUDIO)->t = track_new(p);
+            free(p);
+        }
         else if (playlist_is_name(n)) entries_push(&A.files, n, ENTRY_LIST);
     }
     closedir(d);
@@ -676,6 +761,18 @@ static void replace_queue(const tracklist *src, int from)
     view_show(&A.queue_view, from);
 }
 
+void app_play_tracks(const tracklist *src, int from)
+{
+    tracklist t = {0};
+    for (int i = 0; i < src->n; i++) {
+        track *c = track_clone(src->v[i]);
+        tl_append(&t, c);
+        track_unref(c);
+    }
+    if (t.n) replace_queue(&t, from);
+    tl_free(&t);
+}
+
 void app_play_folder(int from)
 {
     tracklist t = {0};
@@ -696,6 +793,12 @@ void app_play_folder(int from)
 
 /* ----------------------------------------------------------- playlists --- */
 
+void app_list_name(const char *path, char *out, size_t n)
+{
+    const char *b = path_base(path), *e = path_ext(b);
+    snprintf(out, n, "%.*s", (int)(strcmp(e, "m3u8") ? strlen(b) : (size_t)(e - b - 1)), b);
+}
+
 char *app_list_path(const char *name)
 {
     char *file = xasprintf("%s%s", name, playlist_is_name(name) ? "" : ".m3u8");
@@ -710,9 +813,15 @@ void app_reload_lists(const char *select)
     entries_clear(&A.lists);
     for (auto_list a = AUTO_NONE + 1; a < AUTO_COUNT; a++) entries_push(&A.lists, app_auto_name(a), ENTRY_AUTO);
     DIR *d = opendir(A.list_dir);
-    for (struct dirent *e; d && (e = readdir(d));)
-        if (e->d_name[0] != '.' && playlist_is_name(e->d_name)) entries_push(&A.lists, e->d_name, ENTRY_LIST);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.' || !playlist_is_name(e->d_name)) continue;
+        entry *n = entries_push(&A.lists, e->d_name, ENTRY_LIST);
+        char *p = path_join(A.list_dir, e->d_name);
+        if (!playlist_summary(p, &n->count, &n->duration)) n->count = -1;
+        free(p);
+    }
     if (d) closedir(d);
+    count_open_list();
     if (A.lists.n) qsort(A.lists.v, (size_t)A.lists.n, sizeof(entry), by_type_and_name);
     app_sync_views();
     entries_select(&A.lists, &A.lists_view, was);
@@ -745,20 +854,30 @@ void app_edit_playlist(const char *path)
     A.edit_view.cur = A.edit_view.top = 0;
     A.edit_view.filter[0] = 0;
     for (int i = 0; i < A.edit.n; i++) worker_scan(A.edit.v[i]);
-    A.left = LEFT_EDIT;
-    A.focus = FOCUS_LEFT;
+    A.list_shown = true;
     A.dirty = true;
+}
+
+void app_list_renamed(const char *from, const char *to)
+{
+    if (!A.edit_path || strcmp(A.edit_path, from)) return;
+    free(A.edit_path);
+    A.edit_path = to ? xstrdup(to) : NULL;
+    if (!to) app_close_edit();
 }
 
 void app_close_edit(void)
 {
+    if (A.edit_unsaved) save_open_list();
+    A.edit_unsaved = false;
     unsigned version = A.edit.version;
     tl_free(&A.edit);
     A.edit.version = version + 1;
     free(A.edit_path);
     A.edit_path = NULL;
     A.edit_auto = AUTO_NONE;
-    if (A.left == LEFT_EDIT) A.left = LEFT_PLAYLISTS;
+    if (A.list_shown && A.focus == FOCUS_RIGHT) A.focus = FOCUS_LEFT;
+    A.list_shown = false;
     A.dirty = true;
 }
 
@@ -768,13 +887,13 @@ void app_append_to_playlist(const char *path, const tracklist *src)
     if (A.edit_path && !strcmp(A.edit_path, path)) {
         app_edit_begin(&A.edit);
         for (int i = 0, n = src->n; i < n; i++) { /* src may be the open list */
-            track *t = track_new(src->v[i]->path);
-            t->duration = src->v[i]->duration;
-            if (path_is_url(t->path) && src->v[i]->title) t->title = xstrdup(src->v[i]->title);
+            track *t = track_clone(src->v[i]);
             tl_append(&A.edit, t);
             track_unref(t);
         }
         app_edit_end(&A.edit);
+        app_sync_views();
+        if (A.focus == FOCUS_LEFT) view_show(&A.edit_view, A.edit.n - 1);
     } else {
         tracklist t = {0};
         if (access(path, F_OK) == 0 && !playlist_load(&t, path)) {
@@ -788,15 +907,20 @@ void app_append_to_playlist(const char *path, const tracklist *src)
         tl_free(&t);
         app_reload_lists(path_base(path));
     }
-    if (ok) toast("Added %d track%s to %s", src->n, src->n == 1 ? "" : "s", path_base(path));
+    char name[256], label[200];
+    app_list_name(path, name, sizeof name);
+    if (src->n == 1) track_label(src->v[0], label, sizeof label);
+    else snprintf(label, sizeof label, "%d tracks", src->n);
+    if (ok) toast("Added to %s: %s", name, label);
     else toast_error("Cannot save %s", path);
 }
 
-void app_dirs_to_playlist(const char *path, strlist dirs)
+void app_paths_to_playlist(const char *path, strlist paths)
 {
-    strlist_push(&list_targets, xstrdup(path));
-    toast("Scanning folders...");
-    worker_walk(dirs, ADD_TO_LIST + (int)list_targets.n - 1);
+    size_t i = 0;
+    while (i < list_targets.n && strcmp(list_targets.v[i], path)) i++;
+    if (i == list_targets.n) strlist_push(&list_targets, xstrdup(path));
+    app_add_paths(paths, ADD_TO_LIST + (int)i);
 }
 
 /* -------------------------------------------------------------- search --- */
@@ -866,17 +990,177 @@ void app_set_library(const char *path)
     A.library = full;
     A.scan_time = now_ns();
     library_scan(full);
-    toast("Press 5 to search everything below %s", full);
+    toast("Press 8 for the artists and albums below %s, 5 to search", full);
+}
+
+/* The choice of an artist or album lasts, its index does not. */
+static void set_choice(char **dst, const char *s)
+{
+    char *own = s ? xstrdup(s) : NULL;
+    free(*dst);
+    *dst = own;
+}
+
+static int by_album_name(const void *pa, const void *pb)
+{
+    const library_group *a = *(library_group *const *)pa, *b = *(library_group *const *)pb;
+    if (!*a->album != !*b->album) return *a->album ? -1 : 1;
+    int c = natural_cmp(a->album, b->album);
+    return c ? c : (a->first > b->first) - (a->first < b->first);
+}
+
+static void push_group(const library_group *g)
+{
+    entry *e = entries_push(&A.groups, g->album ? g->album : g->artist, g->album ? ENTRY_ALBUM : ENTRY_ARTIST);
+    if (g->album) e->artist = xstrdup(g->artist);
+    e->count = g->tracks;
+    e->duration = g->duration;
+    e->year = g->year;
+}
+
+static void list_artists(void)
+{
+    const library_group *v;
+    size_t n = library_artists(&v);
+    if (n > 1) entries_push(&A.groups, "All albums", ENTRY_ALL);
+    for (size_t i = 0; i < n; i++) push_group(&v[i]);
+}
+
+static void list_albums(void)
+{
+    const library_group *v;
+    size_t n = library_albums(&v), k = 0;
+    const library_group **mine = xmalloc(n * sizeof *mine);
+    for (size_t i = 0; i < n; i++)
+        if (A.lib_all || !strcmp(v[i].artist, A.lib_artist)) mine[k++] = &v[i];
+    if (A.lib_all && k) qsort(mine, k, sizeof *mine, by_album_name);
+    entries_push(&A.groups, "..", ENTRY_UP);
+    if (!A.lib_all && k > 1) entries_push(&A.groups, "All tracks", ENTRY_ALL);
+    for (size_t i = 0; i < k; i++) push_group(mine[i]);
+    free(mine);
+}
+
+static void select_group(const char *name, const char *artist)
+{
+    for (int i = 0; name && i < A.groups.n; i++) {
+        const entry *e = &A.groups.v[i];
+        if (!strcmp(e->name, name) && (!artist || !e->artist || !strcmp(e->artist, artist))) view_show(&A.groups_view, i);
+    }
+}
+
+static void refresh_library(bool keep_cursor)
+{
+    A.lib_stale = false;
+    A.dirty = true;
+    if (A.lib_level == LIB_TRACKS) {
+        tracklist now = {0};
+        library_tracks(A.lib_artist, A.lib_album, &now);
+        if (now.n) {
+            regenerate(&A.songs, &A.songs_view, now, keep_cursor);
+            return;
+        }
+        A.lib_level = LIB_ARTISTS; /* the files are gone */
+    }
+    int i = view_index(&A.groups_view);
+    char *name = keep_cursor && i >= 0 && i < A.groups.n ? xstrdup(A.groups.v[i].name) : NULL;
+    char *artist = name && A.groups.v[i].artist ? xstrdup(A.groups.v[i].artist) : NULL;
+    entries_clear(&A.groups);
+    if (!keep_cursor) A.groups_view.cur = A.groups_view.top = 0;
+    if (A.lib_level == LIB_ALBUMS) {
+        list_albums();
+        if (A.groups.n < 2) {
+            entries_clear(&A.groups);
+            A.lib_level = LIB_ARTISTS;
+        }
+    }
+    if (A.lib_level == LIB_ARTISTS) list_artists();
+    app_sync_views();
+    select_group(name, artist);
+    free(name);
+    free(artist);
+}
+
+void app_open_library(void)
+{
+    A.vis_full = false;
+    A.left = LEFT_LIBRARY;
+    A.focus = FOCUS_LEFT;
+    update_library();
+    if (!A.groups.n) refresh_library(false);
+    A.dirty = true;
+}
+
+void app_library_enter(const entry *e)
+{
+    if (e->type == ENTRY_UP) {
+        app_library_up();
+        return;
+    }
+    if (A.lib_level == LIB_ARTISTS) {
+        A.lib_all = e->type == ENTRY_ALL;
+        set_choice(&A.lib_artist, A.lib_all ? NULL : e->name);
+        set_choice(&A.lib_album, NULL);
+        const library_group *v;
+        size_t n = library_artists(&v);
+        A.lib_level = LIB_ALBUMS;
+        for (size_t i = 0; i < n && !A.lib_all; i++) {
+            if (v[i].albums != 1 || strcmp(v[i].artist, e->name)) continue;
+            size_t first = v[i].first; /* nothing to choose from */
+            library_albums(&v);
+            set_choice(&A.lib_album, v[first].album);
+            A.lib_level = LIB_TRACKS;
+            break;
+        }
+    } else {
+        if (e->type == ENTRY_ALBUM) set_choice(&A.lib_artist, e->artist);
+        set_choice(&A.lib_album, e->type == ENTRY_ALBUM ? e->name : NULL);
+        A.lib_level = LIB_TRACKS;
+    }
+    A.groups_view.filter[0] = A.songs_view.filter[0] = 0;
+    A.groups_view.stale = A.songs_view.stale = true;
+    refresh_library(false);
+}
+
+void app_library_up(void)
+{
+    if (A.lib_level == LIB_ARTISTS) return;
+    const library_group *v;
+    size_t n = library_artists(&v);
+    bool single = false;
+    for (size_t i = 0; i < n && !A.lib_all; i++) single |= v[i].albums == 1 && !strcmp(v[i].artist, A.lib_artist);
+    bool artists = A.lib_level == LIB_ALBUMS || single;
+    const char *name = artists ? A.lib_all ? "All albums" : A.lib_artist : A.lib_album ? A.lib_album : "All tracks";
+    A.lib_level = artists ? LIB_ARTISTS : LIB_ALBUMS;
+    A.groups_view.filter[0] = 0;
+    A.groups_view.stale = true;
+    refresh_library(false);
+    select_group(name, artists ? NULL : A.lib_artist);
+}
+
+void app_library_collect(const entry *e, tracklist *out)
+{
+    if (e->type == ENTRY_ALL) library_tracks(A.lib_level == LIB_ARTISTS ? NULL : A.lib_artist, NULL, out);
+    else if (e->type == ENTRY_ARTIST) library_tracks(e->name, NULL, out);
+    else if (e->type == ENTRY_ALBUM) library_tracks(e->artist, e->name, out);
+}
+
+static bool group_marked(void)
+{
+    bool any = false;
+    for (int i = 0; i < A.groups.n; i++) any |= A.groups.v[i].marked;
+    return any;
 }
 
 static void poll_library(void)
 {
     if (library_poll()) {
-        A.found_stale = true;
+        A.found_stale = A.lib_stale = true;
         if (A.edit_auto == AUTO_RECENT) A.auto_stale = true;
     }
     /* Marks would be lost, so a new index waits until they are gone. */
     if (A.found_stale && A.left == LEFT_SEARCH && !tl_marked(&A.found)) refresh_found(true);
+    if (A.lib_stale && A.left == LEFT_LIBRARY && !(A.lib_level == LIB_TRACKS ? tl_marked(&A.songs) > 0 : group_marked()))
+        refresh_library(true);
 }
 
 /* ------------------------------------------------------------ stations --- */
@@ -962,21 +1246,18 @@ void app_open_auto(auto_list a)
     A.edit_auto = a;
     A.edit_view.filter[0] = 0;
     refresh_auto(false);
-    A.left = LEFT_EDIT;
-    A.focus = FOCUS_LEFT;
+    A.list_shown = true;
 }
 
 void app_play_auto(auto_list a, int from)
 {
     tracklist t = {0};
-    if (a == A.edit_auto && A.edit.n) /* exactly what the user sees */
-        for (int i = 0; i < A.edit.n; i++) {
-            track *c = track_clone(A.edit.v[i]);
-            tl_append(&t, c);
-            track_unref(c);
-        }
-    else app_auto_collect(a, &t);
     size_t done, total;
+    if (a == A.edit_auto && A.edit.n) { /* exactly what the user sees */
+        app_play_tracks(&A.edit, from);
+        return;
+    }
+    app_auto_collect(a, &t);
     if (t.n) replace_queue(&t, from);
     else if (a == AUTO_FAVOURITES) toast("No favourites yet: press * on a track");
     else if (a == AUTO_MOST_PLAYED) toast("Nothing has been played long enough yet");
@@ -1081,12 +1362,31 @@ static void take_text(char **dst, char **src)
     *src = NULL;
 }
 
+/* Without this the artist would be repeated on every row of an album. */
+static void compare_file_artists(void)
+{
+    const char *first = NULL;
+    A.files_mixed = false;
+    for (int i = 0; i < A.files.n && !A.files_mixed; i++) {
+        const char *artist = A.files.v[i].t ? A.files.v[i].t->artist : NULL;
+        if (artist && first && strcmp(artist, first)) A.files_mixed = true;
+        if (artist) first = artist;
+    }
+}
+
 static void poll_worker(void)
 {
     bool tags_changed = false;
     for (result *r; (r = worker_take()); result_free(r)) {
         if (r->type == RESULT_FILES) {
             add_files(&r->files, r->tag);
+            continue;
+        }
+        if (r->type == RESULT_COUNT) {
+            if (r->version != A.files.version || r->tag >= A.files.n) continue; /* of another folder */
+            A.files.v[r->tag].count = r->count;
+            A.files.v[r->tag].more = r->more;
+            A.dirty = true;
             continue;
         }
         if (r->type == RESULT_LYRICS) {
@@ -1106,6 +1406,9 @@ static void poll_worker(void)
     }
     if (!tags_changed) return;
     A.tags_version++;
+    compare_file_artists();
+    count_open_list();
+    if (A.files_view.filter[0]) A.files_view.stale = true;
     if (A.queue_view.filter[0]) A.queue_view.stale = true;
     if (A.edit_view.filter[0]) A.edit_view.stale = true;
     sync_next(); /* the next track may have turned out to be unplayable */
@@ -1365,6 +1668,10 @@ void app_load_state(void)
             A.shuffle = clamp_int(v, 0, 1);
         } else if (!strcmp(l, "hidden_files")) {
             A.show_hidden = clamp_int(v, 0, 1);
+        } else if (!strcmp(l, "file_names")) {
+            A.file_names = clamp_int(v, 0, 1);
+        } else if (!strcmp(l, "album_headings")) {
+            A.headings = clamp_int(v, 0, 1);
         } else if (!strcmp(l, "fps")) {
             A.fps = clamp_int(v, 5, 60);
         } else if (!strcmp(l, "replaygain")) {
@@ -1418,6 +1725,7 @@ void app_load_state(void)
 void app_save_state(void)
 {
     vis_save_at = 0;
+    if (A.edit_unsaved) save_open_list();
     char *dir = dir_state();
     mkdir_p(dir);
     free(dir);
@@ -1426,6 +1734,7 @@ void app_save_state(void)
                theme_current() < 0 ? "shared" : TH.name, vis_name(A.vis), A.vis_strip, A.vis_full);
     buf_printf(&b, "volume=%d\nrepeat=%d\nshuffle=%d\n", A.own_volume, (int)A.repeat, A.shuffle);
     buf_printf(&b, "hidden_files=%d\nfps=%d\nreplaygain=%d\n", A.show_hidden, A.fps, (int)A.gain);
+    buf_printf(&b, "file_names=%d\nalbum_headings=%d\n", A.file_names, A.headings);
     buf_printf(&b, "crossfade=%d\nequalizer=%d\nequalizer_bands=", A.crossfade, A.eq.on);
     for (int i = 0; i < EQ_BANDS; i++) buf_printf(&b, "%d%c", A.eq.db[i], i + 1 < EQ_BANDS ? ' ' : '\n');
     if (A.library && !strchr(A.library, '\n')) buf_printf(&b, "library=%s\n", A.library);
@@ -1457,8 +1766,16 @@ void app_free(void)
     strlist_free(&list_targets);
     entries_clear(&A.files);
     entries_clear(&A.lists);
+    entries_clear(&A.groups);
+    tl_free(&A.songs);
+    free(target_paths.slot);
+    free(A.lib_artist);
+    free(A.lib_album);
     free(A.files.v);
     free(A.lists.v);
+    free(A.groups.v);
+    free(A.groups_view.map);
+    free(A.songs_view.map);
     free(A.files_view.map);
     free(A.lists_view.map);
     free(A.edit_view.map);

@@ -13,8 +13,9 @@ source, so there is nothing to install besides the program itself.
   crossfade that leaves albums alone
 - **Ten-band equalizer** with presets; changes are heard and seen at once
 - **Lyrics** in time with the music, from `.lrc` files or tags
-- **File browser, play queue and playlists** side by side, with marking,
-  moving, sorting, filtering and 50 levels of undo
+- **File browser next to the play queue or a playlist:** what you add on the left
+  appears on the right, with marking, moving, sorting, filtering and 50 levels of undo
+- **Artists and albums** of the whole music library, in any folder structure
 - **Search over the whole music library** while you type; 30 000 songs take
   a few milliseconds
 - **Favourites, most played and recently added** as playlists that make
@@ -37,6 +38,7 @@ source, so there is nothing to install besides the program itself.
 
 | | |
 |---|---|
+| ![Library](docs/screenshots/library.png) The library by artist and album, next to an open playlist with album headings, "dracula" theme | ![Playlist beside the files](docs/screenshots/playlist.png) Filling a playlist from the files; a check mark shows what is already on it, "rose-pine" theme |
 | ![Lyrics](docs/screenshots/lyrics.png) Lyrics that follow the music, with favourites starred in the queue | ![Equalizer](docs/screenshots/equalizer.png) The equalizer with the "Rock" preset, "nord" theme |
 | ![Station search](docs/screenshots/stations.png) Searching for radio stations in Finland, "tokyo-night" theme | ![Internet radio](docs/screenshots/radio.png) Radio stations in the queue, with the current song in the bottom line, "catppuccin" theme |
 | ![Theme menu](docs/screenshots/themes.png) Choosing a theme with live preview, next to an open playlist | ![Light theme](docs/screenshots/light.png) Light theme "paper" with the VU meter |
@@ -103,8 +105,10 @@ Press `?` in the program for all keys. The most important ones:
 | `+` `-` `m`     | volume, mute                                                |
 | `s` `r`         | shuffle, repeat                                             |
 | `1` `2` `3` `4` | files, playlists, queue, visualizer; `Tab` switches panels  |
-| `5` `6`         | search the music library, show the lyrics                   |
-| `7`             | find radio stations                                         |
+| `5` `8`         | search the music library, browse its artists and albums     |
+| `6` `7`         | show the lyrics, find radio stations                        |
+| `a` `u`         | add to the queue or playlist on the right, undo             |
+| `O` `H`         | swap the queue and the open playlist, album names above tracks |
 | `*`             | add to the favourites, or remove from them                  |
 | `e` `E`         | equalizer, turn it on or off                                |
 | `X`             | crossfade                                                   |
@@ -119,20 +123,47 @@ full screen, and brings the same style back; stepping through the styles with `v
 gets to "off" as well. The style, off and full screen are remembered for the next time.
 
 **In the file browser,** `Enter` opens a folder or plays a file, and
-`Backspace` goes up. `a` adds the file or a whole folder tree to the queue, `i`
-plays it next, and `A` plays the current folder from the cursor on. `P` adds to
-a playlist and `o` opens a typed path, with `Tab` completion, or a radio address.
+`Backspace` goes up. `a` adds the file or a whole folder tree to what the right panel
+shows, `i` plays it next, and `A` plays the current folder from the cursor on. `P` adds
+to any playlist and `o` opens a typed path, with `Tab` completion, or a radio address.
+Files appear with the number and title from their tags, and `N` shows the file names
+instead. Folders tell how many tracks they have, with a `+` if there was no time to count
+them all.
 
 **In the queue and in playlists,** `x` marks tracks, and every command then acts
 on all marked ones. `d` removes, `J` and `K` move, `S` sorts or removes
-duplicates, `u` and `U` undo and redo. `w` saves the queue as a playlist.
+duplicates, `u` and `U` undo and redo. `w` saves the queue as a playlist. `H` shows the
+name of each album above its tracks.
 
-**In the list of playlists,** `Enter` plays one and the right arrow opens it for
-editing. Changes are saved immediately. `N`, `R` and `d` create, rename and
-delete. The three lists with a star make themselves: your favourites, the 200
+**In the list of playlists,** `Enter` plays one, the right arrow opens it on the right,
+and `N`, `R` and `d` create, rename and delete. The three lists with a star make themselves: your favourites, the 200
 most played tracks and the 200 that were added to the library last. A track counts
 as played when half of it, or four minutes, has been heard; a radio station after one
 minute.
+
+### Putting a playlist together
+
+1. Press `2` and then `N` for a new playlist, or the right arrow to open one. It takes
+   the place of the queue on the right.
+2. Go to the files with `1`, to the artists and albums with `8`, or search with `5`.
+3. `a` adds the track, folder, album or artist to the playlist. Files that it already
+   has are marked with `✓`, and `u` takes the last addition back.
+
+`Tab` moves to the playlist, where tracks can be moved and removed. Every change is saved
+immediately. `O` shows the queue on the right again, and then `a` adds to the queue; the
+title of the panel always names both. In the queue `a` copies tracks to the open playlist,
+and in the playlist to the queue. `Backspace` closes the playlist.
+
+### Artists and albums
+
+`8` lists the artists of the music library. The right arrow or `Enter` opens an artist and
+then an album, the left arrow goes back, and "All albums" shows the albums of everyone.
+`a` adds a whole artist or album, `i` plays it next and `A` plays it now.
+
+Names and years come from the tags, so the folders may be arranged in any way. An album
+is listed under its album artist. Without that tag, a guest ("feat.") does not count, and
+an album by three or more artists, none of whom has more than half of it, belongs to
+"Various artists".
 
 ### Internet radio
 
@@ -176,7 +207,7 @@ never distorts. Turn up the volume to make up for it.
 
 ### Lyrics
 
-`6` shows the lyrics of the current track. They come from a file with the same
+`6` or `y` shows the lyrics of the current track. They come from a file with the same
 name and the ending `.lrc` beside the music, from the tags of the file, or from a
 `.txt` file. If they contain times, the line that is being sung is highlighted and
 stays in the middle. Scroll with the arrow keys and press `Enter` to continue the

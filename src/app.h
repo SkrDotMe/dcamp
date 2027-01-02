@@ -16,13 +16,15 @@
 #include "vis.h"
 #include "worker.h"
 
-typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_EDIT, LEFT_SEARCH, LEFT_LYRICS, LEFT_RADIO } left_mode;
-typedef enum { FOCUS_LEFT, FOCUS_QUEUE } focus_side;
+typedef enum { LEFT_FILES, LEFT_PLAYLISTS, LEFT_SEARCH, LEFT_LYRICS, LEFT_RADIO, LEFT_LIBRARY } left_mode;
+/* The right panel shows the queue or the open playlist. */
+typedef enum { FOCUS_LEFT, FOCUS_RIGHT } focus_side;
 typedef enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE } repeat_mode;
 typedef enum { MODAL_NONE, MODAL_HELP, MODAL_MENU, MODAL_PROMPT, MODAL_EQ } modal_kind;
 /* Playlists that make themselves. */
 typedef enum { AUTO_NONE, AUTO_FAVOURITES, AUTO_MOST_PLAYED, AUTO_RECENT, AUTO_COUNT } auto_list;
-#define TABS 7
+#define TABS 8
+#define MAX_ROWS 200 /* of a panel, for the mouse */
 
 /* Cursor, scroll position and filter of one list. `map` translates visible
  * rows to list indices. */
@@ -34,12 +36,20 @@ typedef struct {
     bool stale;
 } view;
 
-typedef enum { ENTRY_UP, ENTRY_DIR, ENTRY_AUTO, ENTRY_LIST, ENTRY_AUDIO } entry_type;
+/* ENTRY_ALL stands for all the artists' albums, or all albums of one artist. */
+typedef enum { ENTRY_UP, ENTRY_DIR, ENTRY_AUTO, ENTRY_LIST, ENTRY_AUDIO, ENTRY_ALL, ENTRY_ARTIST, ENTRY_ALBUM } entry_type;
 
 typedef struct {
     char *name;
     entry_type type;
     bool marked;
+    bool asked;      /* ENTRY_DIR: the tracks are being counted */
+    bool more;       /* there are more than `count` */
+    int count;       /* of tracks, -1 if unknown */
+    double duration; /* of them all, 0 if unknown */
+    track *t;        /* ENTRY_AUDIO, has the tags once the row has been seen */
+    char *artist;    /* ENTRY_ALBUM */
+    int year;
 } entry;
 
 typedef struct {
@@ -74,6 +84,9 @@ typedef struct {
     left_mode left;
     focus_side focus;
     bool vis_full, vis_strip, show_hidden;
+    bool list_shown; /* the open playlist is at the right, not the queue */
+    bool file_names; /* instead of titles in the files */
+    bool headings;   /* album names above the tracks */
     vis_mode vis;
     int fps;
 
@@ -81,6 +94,7 @@ typedef struct {
     char *dir;
     entries files;
     view files_view;
+    bool files_mixed; /* the tracks of the folder have several artists */
 
     /* playlists */
     char *list_dir;
@@ -90,7 +104,19 @@ typedef struct {
     char *edit_path;     /* the open playlist, or */
     auto_list edit_auto; /* the open automatic one */
     bool auto_stale;     /* its content has changed */
+    bool edit_unsaved;   /* durations that the file does not have yet */
     view edit_view;
+
+    /* artists and albums of the library */
+    enum { LIB_ARTISTS, LIB_ALBUMS, LIB_TRACKS } lib_level;
+    char *lib_artist; /* chosen one, NULL for all */
+    char *lib_album;  /* chosen one, NULL for all of the artist */
+    bool lib_all;     /* came through the list of all albums */
+    bool lib_stale;   /* a newer index is available */
+    entries groups;
+    view groups_view;
+    tracklist songs;
+    view songs_view;
 
     /* search in the library */
     char *library; /* its folder, NULL if unknown */
@@ -172,9 +198,10 @@ typedef struct {
 
     /* rectangles of the last frame, for the mouse */
     struct {
-        rect left, queue, progress, volume, vis, menu;
+        rect left, right, progress, volume, vis, menu;
         rect tabs[TABS];
-        int lyric_rows[200]; /* view row per row of the panel, or -1 */
+        rect right_tabs[2];    /* the queue and the open playlist */
+        int rows[2][MAX_ROWS]; /* view row per row of the left and right panel, or -1 */
     } hit;
 } app;
 
@@ -202,6 +229,13 @@ void view_show(view *v, int index); /* moves the cursor to a list index */
 void app_sync_views(void);
 view *app_view(void);        /* of the focused panel */
 tracklist *app_tracks(void); /* list in the focused panel, or NULL */
+/* The list in the right panel. */
+tracklist *app_right(void);
+bool app_list_open(void);         /* there is an open playlist, shown or not */
+const char *app_target(void);     /* the playlist at the right that can be added to, or NULL */
+bool app_in_target(const char *path); /* it contains this file */
+/* The name of a playlist without the usual ending. */
+void app_list_name(const char *path, char *out, size_t n);
 
 /* ------------------------------------------------------------ playback --- */
 /* rekey: the user picked the track, so it restarts the shuffle history. */
@@ -235,6 +269,8 @@ void app_add_paths(strlist paths, int how); /* takes ownership */
 void app_add_tracks(const tracklist *src, int how);
 void app_play_folder(int from); /* replaces the queue by the open directory */
 void app_load_playlist(const char *path, int from);
+void app_play_tracks(const tracklist *src, int from); /* replaces the queue by copies */
+/* Opens a playlist in the right panel. */
 void app_edit_playlist(const char *path);
 void app_close_edit(void);
 const char *app_auto_name(auto_list a);
@@ -245,12 +281,19 @@ void app_play_auto(auto_list a, int from);
 void app_like(const tracklist *l); /* or the opposite, if all are favourites */
 void app_unlike(const tracklist *l);
 void app_append_to_playlist(const char *path, const tracklist *src);
-void app_dirs_to_playlist(const char *path, strlist dirs); /* takes ownership */
+void app_paths_to_playlist(const char *path, strlist paths); /* takes ownership */
+/* Keep the open playlist right when its file is renamed or deleted. */
+void app_list_renamed(const char *from, const char *to);
 char *app_list_path(const char *name);
 /* Shows the search panel and brings the index up to date. */
 void app_open_search(void);
 void app_search(const char *query);
 void app_set_library(const char *path);
+/* Artists, their albums and the tracks of those. */
+void app_open_library(void);
+void app_library_enter(const entry *e);
+void app_library_up(void);
+void app_library_collect(const entry *e, tracklist *out);
 void app_open_radio(void);
 void app_find_stations(const char *query); /* asks the directory on the internet */
 void app_open_lyrics(void);

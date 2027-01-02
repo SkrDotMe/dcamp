@@ -23,6 +23,7 @@ void tags_free(tags *t)
     free(t->title);
     free(t->artist);
     free(t->album);
+    free(t->album_artist);
     free(t->lyrics);
     *t = (tags){0};
 }
@@ -41,6 +42,14 @@ static void set_text(char **dst, const char *s, size_t n)
         while (n && ((unsigned char)s[n] & 0xc0) == 0x80) n--;
     }
     *dst = xstrndup(s, n);
+}
+
+/* Stores the number that a value such as "3/12" or "2021-05-28" begins with. */
+static void set_number(int *dst, const char *s, size_t n)
+{
+    char num[12] = {0};
+    memcpy(num, s, MIN(n, sizeof num - 1));
+    if (!*dst) *dst = (int)CLAMP(strtol(num, NULL, 10), 0L, 99999L);
 }
 
 /* -------------------------------------------------------------- lyrics --- */
@@ -122,15 +131,12 @@ static void vorbis_comment(tags *t, const char *s, size_t n)
     if (KEY("TITLE")) set_text(&t->title, eq + 1, vlen);
     else if (KEY("ARTIST")) set_text(&t->artist, eq + 1, vlen);
     else if (KEY("ALBUM")) set_text(&t->album, eq + 1, vlen);
-    else if (KEY("TRACKNUMBER") && !t->track) {
-        char num[12] = {0};
-        memcpy(num, eq + 1, MIN(vlen, sizeof num - 1));
-        t->track = atoi(num);
-    } else if (is_lyrics_key(s, klen)) {
-        set_lyrics(t, eq + 1, vlen);
-    } else {
-        loudness_tag(&t->loud, s, klen, eq + 1, vlen);
-    }
+    else if (KEY("ALBUMARTIST") || KEY("ALBUM ARTIST")) set_text(&t->album_artist, eq + 1, vlen);
+    else if (KEY("TRACKNUMBER")) set_number(&t->track, eq + 1, vlen);
+    else if (KEY("DISCNUMBER")) set_number(&t->disc, eq + 1, vlen);
+    else if (KEY("DATE") || KEY("YEAR")) set_number(&t->year, eq + 1, vlen);
+    else if (is_lyrics_key(s, klen)) set_lyrics(t, eq + 1, vlen);
+    else loudness_tag(&t->loud, s, klen, eq + 1, vlen);
 #undef KEY
 }
 
@@ -285,15 +291,21 @@ static void id3_frame(tags *t, const char *id, const uint8_t *p, size_t n)
         if (t->want_lyrics) (id[0] == 'U' ? id3_plain_lyrics : id3_synced_lyrics)(t, p, n);
         return;
     }
-    int which = ID("TT2", "TIT2") ? 1 : ID("TP1", "TPE1") ? 2 : ID("TAL", "TALB") ? 3 : ID("TRK", "TRCK") ? 4 : 0;
+    char **text = ID("TT2", "TIT2")   ? &t->title
+                  : ID("TP1", "TPE1") ? &t->artist
+                  : ID("TAL", "TALB") ? &t->album
+                  : ID("TP2", "TPE2") ? &t->album_artist
+                                      : NULL;
+    int *number = ID("TRK", "TRCK")                        ? &t->track
+                  : ID("TPA", "TPOS")                      ? &t->disc
+                  : ID("TYE", "TYER") || ID("TYE", "TDRC") ? &t->year
+                                                           : NULL;
 #undef ID
-    if (!which) return;
+    if (!text && !number) return;
     n = MIN(n, (size_t)MAX_TEXT * 4);
     char *s = id3_text(p[0], p + 1, n - 1);
-    if (which == 1) set_text(&t->title, s, strlen(s));
-    if (which == 2) set_text(&t->artist, s, strlen(s));
-    if (which == 3) set_text(&t->album, s, strlen(s));
-    if (which == 4 && !t->track) t->track = atoi(s);
+    if (text) set_text(text, s, strlen(s));
+    else set_number(number, s, strlen(s));
     free(s);
 }
 
@@ -352,6 +364,7 @@ static void id3v1(tags *t, FILE *f)
     s = latin1_to_utf8(b + 63, strnlen((char *)b + 63, 30));
     set_text(&t->album, s, strlen(s));
     free(s);
+    set_number(&t->year, (char *)b + 93, 4);
     if (!t->track && !b[125]) t->track = b[126];
 }
 

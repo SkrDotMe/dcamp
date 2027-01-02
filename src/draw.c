@@ -16,8 +16,9 @@ static style accent(void) { return (style){TH.accent, TH.bg, ATTR_BOLD}; }
 
 static rect inner(rect r) { return (rect){r.x + 1, r.y + 1, MAX(r.w - 2, 0), MAX(r.h - 2, 0)}; }
 
-/* Frame with a title on the left and a summary on the right. */
-static void panel(rect r, const char *title, const char *info, bool focused)
+/* Frame with a title on the left and a summary on the right. Returns the columns
+ * that are left for the title. */
+static int panel(rect r, const char *title, const char *info, bool focused)
 {
     style b = {focused ? TH.accent : TH.border, TH.bg, 0};
     style t = focused ? accent() : (style){TH.dim, TH.bg, ATTR_BOLD};
@@ -38,6 +39,7 @@ static void panel(rect r, const char *title, const char *info, bool focused)
         scr_text(x + 1, r.y, info_w, info, dim());
         scr_put(x + 1 + info_w, r.y, ' ', dim());
     }
+    return MAX(r.w - (fits ? info_w : 0) - 11, 0);
 }
 
 static void scrollbar(rect r, int top, int rows, int total, bool focused)
@@ -74,42 +76,133 @@ static style row_style(bool cursor, bool focused, color fg)
     return (style){fg, TH.bg, 0};
 }
 
+static const char *plural(int n) { return n == 1 ? "" : "s"; }
+
+/* Background work for the rows that are seen. */
+static void look_into(entry *n, int i)
+{
+    if (n->t) worker_scan(n->t);
+    if (n->type != ENTRY_DIR || n->asked) return;
+    n->asked = true;
+    worker_count(path_join(A.dir, n->name), A.files.version, i);
+}
+
+/* What the row is called, such as " 3  Signal Lost". */
+static void entry_label(const entry *n, char *out, size_t size)
+{
+    const track *t = n->t;
+    if (t && t->title && !A.file_names) {
+        char number[16] = "", label[1024];
+        if (t->number > 0) snprintf(number, sizeof number, "%2d  ", t->number);
+        if (A.files_mixed) track_label(t, label, sizeof label);
+        else snprintf(label, sizeof label, "%s", t->title);
+        snprintf(out, size, "%s%s", number, label);
+    } else if (n->type == ENTRY_LIST) {
+        app_list_name(n->name, out, size);
+    } else if (!*n->name) {
+        snprintf(out, size, "%s", n->type == ENTRY_ARTIST ? "Unknown artist" : "No album");
+    } else {
+        snprintf(out, size, "%s%s", n->name, n->type == ENTRY_DIR ? "/" : "");
+    }
+}
+
+/* Numbers at the right end of the row; drops what does not fit well. */
+static void entry_facts(const entry *n, int w, char *out, size_t size)
+{
+    char time[32] = "", year[16] = "";
+    *out = 0;
+    if (n->type == ENTRY_AUDIO) {
+        if (n->t->duration > 0) format_time(out, size, n->t->duration + 0.5);
+        return;
+    }
+    if (n->count < 0 || (n->type == ENTRY_DIR && !n->count)) return;
+    if (n->type == ENTRY_LIST && n->duration > 0) format_time(time, sizeof time, n->duration);
+    if (n->type == ENTRY_ALBUM && n->year && w >= 30) snprintf(year, sizeof year, "%d  ", n->year);
+    if (w < 40) snprintf(out, size, "%s%d%s", year, n->count, n->more ? "+" : "");
+    else snprintf(out, size, "%s%d%s track%s%s%8s", year, n->count, n->more ? "+" : "", plural(n->count), n->type == ENTRY_LIST ? " " : "", time);
+    if (n->type != ENTRY_LIST && w >= 40) out[strlen(out) - 8] = 0;
+}
+
 static void draw_entries(rect r, entries *e, view *v, const char *title, bool focused)
 {
     rect in = inner(r);
     char info[64];
-    int audio = 0, marked = 0;
+    int audio = 0, marked = 0, groups = 0;
     for (int i = 0; i < e->n; i++) {
-        audio += e->v[i].type > ENTRY_AUTO;
+        audio += e->v[i].type == ENTRY_LIST || e->v[i].type == ENTRY_AUDIO;
+        groups += e->v[i].type >= ENTRY_ARTIST;
         marked += e->v[i].marked;
     }
     if (marked) snprintf(info, sizeof info, "%d marked", marked);
     else if (e == &A.lists) snprintf(info, sizeof info, "%d lists", e->n);
-    else snprintf(info, sizeof info, "%d file%s", audio, audio == 1 ? "" : "s");
+    else if (e == &A.groups) snprintf(info, sizeof info, "%d %s%s", groups, A.lib_level == LIB_ARTISTS ? "artist" : "album", plural(groups));
+    else snprintf(info, sizeof info, "%d file%s", audio, plural(audio));
     panel(r, title, info, focused);
     view_scroll(v, in.h);
     for (int row = 0; row < in.h && v->top + row < v->n; row++) {
-        const entry *n = &e->v[v->map[v->top + row]];
-        bool cursor = v->top + row == v->cur;
-        color fg = n->marked ? TH.warn : n->type <= ENTRY_AUTO ? TH.accent2 : n->type == ENTRY_LIST ? TH.accent : TH.fg;
-        style st = row_style(cursor, focused, fg);
+        entry *n = &e->v[v->map[v->top + row]];
+        look_into(n, v->map[v->top + row]);
+        bool cursor = v->top + row == v->cur, bad = n->t && n->t->bad;
+        bool open = n->type == ENTRY_LIST && e == &A.lists && A.edit_path && !strcmp(path_base(A.edit_path), n->name);
+        static const bool group[] = {[ENTRY_UP] = true, [ENTRY_DIR] = true, [ENTRY_AUTO] = true, [ENTRY_ALL] = true, [ENTRY_ALBUM] = false};
+        color fg = n->marked ? TH.warn : open ? TH.playing : group[n->type] ? TH.accent2 : n->type == ENTRY_LIST ? TH.accent : bad ? TH.dim : TH.fg;
+        style st = row_style(cursor, focused, fg), sub = st;
+        if (!cursor && !n->marked) sub.fg = TH.dim;
         int y = in.y + row, x = in.x;
+        if (row < MAX_ROWS) A.hit.rows[0][row] = v->top + row;
         scr_fill((rect){x, y, in.w, 1}, ' ', st);
         if (n->marked) scr_put(x, y, 0x2713, st);
         static const uint32_t icons[] = {
-            [ENTRY_UP] = 0x2190, [ENTRY_DIR] = 0x25b8, [ENTRY_AUTO] = 0x2605, [ENTRY_LIST] = 0x2261, [ENTRY_AUDIO] = 0x266a,
+            [ENTRY_UP] = 0x2190,    [ENTRY_DIR] = 0x25b8, [ENTRY_AUTO] = 0x2605,   [ENTRY_LIST] = 0x2261,
+            [ENTRY_AUDIO] = 0x266a, [ENTRY_ALL] = 0x2261, [ENTRY_ARTIST] = 0x25b8, [ENTRY_ALBUM] = 0x25cf,
         };
-        scr_put(x + 1, y, icons[n->type], (style){cursor && focused ? st.fg : n->type == ENTRY_AUDIO ? TH.dim : fg, st.bg, 0});
-        char name[1024];
-        snprintf(name, sizeof name, "%s%s", n->name, n->type == ENTRY_DIR ? "/" : "");
-        scr_field(x + 3, y, in.w - 4, name, st);
+        bool quiet = n->type == ENTRY_AUDIO || n->type >= ENTRY_ARTIST;
+        scr_put(x + 1, y, icons[n->type], (style){cursor && focused ? st.fg : quiet ? TH.dim : fg, st.bg, 0});
+        char name[1100], facts[64];
+        entry_label(n, name, sizeof name);
+        bool artists = n->artist && A.lib_all; /* need the room themselves */
+        entry_facts(n, artists ? MIN(in.w, 39) : in.w, facts, sizeof facts);
+        int facts_w = str_width(facts), end = in.x + in.w - 1 - facts_w, w = MAX(end - (x + 3) - (facts_w ? 3 : 0), 1);
+        scr_text(end, y, facts_w, facts, sub);
+        if (n->t && end - 2 > x + 3) {
+            if (app_in_target(n->t->path)) scr_put(end - 2, y, 0x2713, (style){TH.playing, st.bg, 0});
+            if (stats_liked(n->t->path)) scr_put(end - 3, y, 0x2605, (style){TH.accent2, st.bg, 0});
+            w = MAX(w - 1, 1);
+        }
+        if (artists && w >= 24) {
+            int artist_w = w * 2 / 5;
+            scr_field(x + 3 + w - artist_w, y, artist_w, *n->artist ? n->artist : "Unknown artist", sub);
+            w -= artist_w + 1;
+        }
+        scr_field(x + 3, y, w, name, st);
     }
     scrollbar(r, v->top, in.h, v->n, focused);
     filter_badge(r, v);
 }
 
-/* note replaces the number of tracks and may be NULL. */
-static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const char *note, bool focused)
+/* Where an album begins when its name is shown above the tracks. Neighbours
+ * without an album count as one. */
+static bool album_starts(const tracklist *l, const view *v, int pos)
+{
+    const char *album = l->v[v->map[pos]]->album, *before = pos ? l->v[v->map[pos - 1]]->album : NULL;
+    return album ? !before || strcmp(album, before) : pos && before;
+}
+
+static void draw_heading(int x, int y, int w, const tracklist *l, const view *v, int pos)
+{
+    const track *k = l->v[v->map[pos]];
+    bool one = k->artist; /* a name that holds for the whole album */
+    for (int i = pos + 1; one && i < v->n && i < pos + 100 && !album_starts(l, v, i); i++) {
+        const char *artist = l->v[v->map[i]]->artist;
+        one = artist && !strcmp(artist, k->artist);
+    }
+    int n = scr_text(x, y, w, k->album ? k->album : "No album", (style){TH.accent2, TH.bg, ATTR_BOLD});
+    if (k->album && one && w - n > 6) scr_field(x + n, y, w - n, "", dim()), n += scr_text(x + n + 2, y, w - n - 2, k->artist, dim());
+}
+
+/* note replaces the number of tracks and may be NULL. Returns the columns for the
+ * title, like panel(). */
+static int draw_tracks(rect r, tracklist *l, view *v, const char *title, const char *note, bool focused)
 {
     rect in = inner(r);
     char info[96], t[32];
@@ -118,17 +211,29 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
     if (marked) snprintf(info, sizeof info, "%d marked", marked);
     else if (note) snprintf(info, sizeof info, "%s", note);
     else snprintf(info, sizeof info, "%d track%s \xc2\xb7 %s", l->n, l->n == 1 ? "" : "s", t);
-    panel(r, title, info, focused);
+    int room = panel(r, title, info, focused), side = l == &A.queue || l == &A.edit;
     view_scroll(v, in.h);
+    bool all_albums = l == &A.songs && !A.lib_album; /* of an artist */
+    bool headings = l == &A.radio || l == &A.found ? false : all_albums || (A.headings && l != &A.songs);
+    for (int need = 1; headings && v->top < v->cur && need; v->top += need) { /* the cursor must fit in too */
+        int rows = 0;
+        for (int i = v->top; i <= v->cur; i++) rows += 1 + album_starts(l, v, i);
+        need = rows > in.h;
+    }
 
     int num_w = l->n > 9999 ? 6 : l->n > 999 ? 5 : l->n > 99 ? 4 : 3, time_w = 8;
     int text_w = in.w - num_w - 2 - time_w;
     bool columns = text_w >= 48;
     int artist_w = columns ? text_w * 2 / 5 : 0;
-    for (int row = 0; row < in.h && v->top + row < v->n; row++) {
-        int i = v->map[v->top + row], y = in.y + row, x = in.x;
+    for (int row = 0, pos = v->top; row < in.h && pos < v->n; row++, pos++) {
+        if (headings && album_starts(l, v, pos)) {
+            draw_heading(in.x + 1, in.y + row, in.w - 2, l, v, pos);
+            if (++row >= in.h) break;
+        }
+        int i = v->map[pos], y = in.y + row, x = in.x;
+        if (row < MAX_ROWS) A.hit.rows[side][row] = pos;
         const track *k = l->v[i];
-        bool cursor = v->top + row == v->cur, playing = k == A.current && l == &A.queue;
+        bool cursor = pos == v->cur, playing = k == A.current && l == &A.queue;
         color fg = k->bad ? TH.dim : k->marked ? TH.warn : playing ? TH.playing : TH.fg;
         style st = row_style(cursor, focused, fg);
         if (playing || k->marked) st.fg = fg;
@@ -137,7 +242,8 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
         if (!cursor && !playing && !k->marked) sub.fg = TH.dim;
         scr_fill((rect){x, y, in.w, 1}, ' ', st);
         char num[16];
-        snprintf(num, sizeof num, "%d", i + 1);
+        bool album = l == &A.songs && A.lib_album && k->number > 0;
+        snprintf(num, sizeof num, "%d", album ? k->number : i + 1);
         if (playing) scr_put(x + num_w - 1, y, A.st.state == PLAYER_PAUSED ? 0x2016 : 0x25b8, st);
         else if (k->marked) scr_put(x + num_w - 1, y, 0x2713, st);
         else if (k->bad) scr_put(x + num_w - 1, y, 0x2717, (style){TH.warn, st.bg, 0});
@@ -150,7 +256,10 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
             scr_field(x, y, text_w - artist_w - 1, k->title, st);
             scr_field(x + text_w - artist_w, y, artist_w - 1, second, sub);
         } else {
-            track_label(k, label, sizeof label);
+            /* The title of the panel tells the artist already, but not a guest. */
+            bool known = l == &A.songs && k->title && k->artist && A.lib_artist && !strcmp(k->artist, A.lib_artist);
+            if (known) snprintf(label, sizeof label, "%s", k->title);
+            else track_label(k, label, sizeof label);
             scr_field(x, y, text_w - 1, label, st);
         }
         int at = in.x + in.w - time_w - 1;
@@ -161,9 +270,11 @@ static void draw_tracks(rect r, tracklist *l, view *v, const char *title, const 
             scr_field_right(at, y, time_w, s ? s->format : "radio", sub);
         }
         if (stats_liked(k->path)) scr_put(at - 1, y, 0x2605, (style){TH.accent2, st.bg, 0});
+        if (!side && k->duration < 36000 && app_in_target(k->path)) scr_put(at, y, 0x2713, (style){TH.playing, st.bg, 0});
     }
     scrollbar(r, v->top, in.h, v->n, focused);
     filter_badge(r, v);
+    return room;
 }
 
 /* Replaces the home directory by "~". */
@@ -257,7 +368,6 @@ static void draw_lyrics(rect r, bool focused)
     view *v = &A.lyrics_view;
     const lyrics *l = &A.lyrics;
     panel(r, "Lyrics", l->synced ? "in time with the music" : NULL, focused);
-    for (size_t i = 0; i < LEN(A.hit.lyric_rows); i++) A.hit.lyric_rows[i] = -1;
     if (!l->n) {
         static const char *const none[] = {"No lyrics for this track", "", "They come from the tags of the file or",
                                            "from a .lrc file of the same name beside it"};
@@ -296,11 +406,35 @@ static void draw_lyrics(rect r, bool focused)
             int width = MIN(str_width(text), w);
             scr_fill((rect){in.x, in.y + row, in.w, 1}, ' ', st);
             scr_text(in.x + 1 + (w - width) / 2, in.y + row, width, text, st);
-            if (row < (int)LEN(A.hit.lyric_rows)) A.hit.lyric_rows[row] = i;
+            if (row < MAX_ROWS) A.hit.rows[0][row] = i;
         }
     }
     scrollbar(r, top, in.h, total, focused);
     filter_badge(r, v);
+}
+
+static void draw_library(rect r, bool focused)
+{
+    char title[600], folder[300] = "";
+    const char *artist = A.lib_artist && *A.lib_artist ? A.lib_artist : "Unknown artist", *album = A.lib_album;
+    size_t done = 0, total = 0;
+    bool scanning = library_progress(&done, &total) || (A.library && !total && worker_busy());
+    if (A.lib_level == LIB_ARTISTS) snprintf(title, sizeof title, "Library");
+    else if (A.lib_level == LIB_ALBUMS) snprintf(title, sizeof title, "Library \xe2\x80\xba %s", A.lib_all ? "All albums" : artist);
+    else snprintf(title, sizeof title, "%s \xe2\x80\xba %s", artist, !album ? "All tracks" : *album ? album : "No album");
+    if (A.lib_level == LIB_TRACKS) {
+        draw_tracks(r, &A.songs, &A.songs_view, title, NULL, focused);
+        return;
+    }
+    draw_entries(r, &A.groups, &A.groups_view, title, focused);
+    if (A.groups.n) return;
+    if (A.library) short_path(folder, sizeof folder, A.library);
+    char progress[64] = "Scanning ...";
+    if (total) snprintf(progress, sizeof progress, "Reading tags %zu/%zu", done, total);
+    const char *const none[] = {"No music folder chosen yet", "", "Open it in the files (1) and press L"};
+    const char *const empty[] = {scanning ? progress : "No music found in", folder, "", "L  in the files chooses another folder"};
+    if (A.library) empty_text(inner(r), empty, 4);
+    else empty_text(inner(r), none, 3);
 }
 
 static void draw_left(rect r)
@@ -321,40 +455,81 @@ static void draw_left(rect r)
         draw_radio(r, focused);
     } else if (A.left == LEFT_LYRICS) {
         draw_lyrics(r, focused);
-    } else if (A.left == LEFT_PLAYLISTS) {
+    } else if (A.left == LEFT_LIBRARY) {
+        draw_library(r, focused);
+    } else {
         draw_entries(r, &A.lists, &A.lists_view, "Playlists", focused);
         if (A.lists.n == AUTO_COUNT - 1 && r.h >= 14) {
             static const char *const lines[] = {"No playlists of your own yet", "", "N  create an empty one", "w  save the queue as one"};
             empty_text(inner(r), lines, 4);
         }
-    } else if (A.edit_auto) {
+    }
+}
+
+/* The title of the open playlist, with its icon. */
+static void list_title(char *out, size_t size)
+{
+    char name[256];
+    if (A.edit_auto) {
+        snprintf(out, size, "\xe2\x98\x85 %s", app_auto_name(A.edit_auto));
+    } else {
+        app_list_name(A.edit_path, name, sizeof name);
+        snprintf(out, size, "\xe2\x89\xa1 %s", name);
+    }
+}
+
+static int draw_open_list(rect r, const char *title, bool focused)
+{
+    int room;
+    if (A.edit_auto) {
         static const char *const empty[][2] = {
             [AUTO_FAVOURITES] = {"No favourites yet", "Press * on a track to add it"},
             [AUTO_MOST_PLAYED] = {"Nothing here yet", "A track counts when half of it has been heard"},
             [AUTO_RECENT] = {"No music in the library", "Open its folder in the files (1) and press L"},
         };
-        char title[64];
         size_t done, total;
         bool scanning = A.edit_auto == AUTO_RECENT && library_progress(&done, &total);
-        snprintf(title, sizeof title, "\xe2\x98\x85 %s", app_auto_name(A.edit_auto));
-        draw_tracks(r, &A.edit, &A.edit_view, title, scanning ? "scanning" : NULL, focused);
+        room = draw_tracks(r, &A.edit, &A.edit_view, title, scanning ? "scanning" : NULL, focused);
         if (!A.edit.n && !scanning) empty_text(inner(r), empty[A.edit_auto], 2);
     } else {
-        char title[512];
-        snprintf(title, sizeof title, "\xe2\x89\xa1 %s", path_base(A.edit_path));
-        draw_tracks(r, &A.edit, &A.edit_view, title, NULL, focused);
+        room = draw_tracks(r, &A.edit, &A.edit_view, title, NULL, focused);
         if (!A.edit.n) {
-            static const char *const lines[] = {"This playlist is empty", "Press P on files or tracks to add them"};
-            empty_text(inner(r), lines, 2);
+            static const char *const lines[] = {"This playlist is empty", "", "1  files, 8  artists and albums", "a  there adds to this list"};
+            empty_text(inner(r), lines, 4);
         }
     }
+    return room;
 }
 
-static void draw_queue(rect r)
+/* The queue or the open playlist; the title has both if there are both. */
+static void draw_right(rect r)
 {
-    A.hit.queue = inner(r);
-    draw_tracks(r, &A.queue, &A.queue_view, "Queue", NULL, A.focus == FOCUS_QUEUE);
-    if (!A.queue.n) {
+    bool focused = A.focus == FOCUS_RIGHT, two = app_list_open();
+    char list[300] = "";
+    int room;
+    A.hit.right = inner(r);
+    if (two) list_title(list, sizeof list);
+    if (A.list_shown) {
+        room = draw_open_list(r, "", focused);
+    } else {
+        room = draw_tracks(r, &A.queue, &A.queue_view, two ? "" : "Queue", NULL, focused);
+    }
+    if (two) {
+        const char *const names[] = {"Queue", list};
+        int x = r.x + 2, end = x + room + 1;
+        for (int i = 0; i < 2 && x + 4 < end; i++) {
+            bool on = A.list_shown == (i == 1);
+            int w = MIN(str_width(names[i]), end - x - 2);
+            style st = !on ? dim() : focused ? accent() : (style){TH.fg, TH.bg, ATTR_BOLD};
+            scr_put(x, r.y, ' ', st);
+            scr_field(x + 1, r.y, w, names[i], st);
+            scr_put(x + 1 + w, r.y, ' ', st);
+            A.hit.right_tabs[i] = (rect){x, r.y, w + 2, 1};
+            x += w + 2;
+            if (!i) scr_put(x++, r.y, 0x2502, (style){TH.border, TH.bg, 0});
+        }
+    }
+    if (!A.queue.n && !A.list_shown) {
         static const char *const lines[] = {
             "The queue is empty", "", "Enter  play the selected file", "a  add a file or a whole folder", "?  all keys",
         };
@@ -369,13 +544,14 @@ static void draw_header(int w)
     style bar = normal();
     int x = 1;
     x += scr_text(x, 0, w, "\xe2\x99\xaa " APP_NAME, accent()) + 2;
-    static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics", "Radio"};
-    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_EDIT] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5, [LEFT_RADIO] = 6};
-    int active = A.vis_full ? 3 : A.focus == FOCUS_QUEUE ? 2 : tab_of[A.left];
+    static const char *const tabs[TABS] = {"Files", "Playlists", "Queue", "Visualizer", "Search", "Lyrics", "Radio", "Library"};
+    static const int tab_of[] = {[LEFT_FILES] = 0, [LEFT_PLAYLISTS] = 1, [LEFT_SEARCH] = 4, [LEFT_LYRICS] = 5, [LEFT_RADIO] = 6, [LEFT_LIBRARY] = 7};
+    int active = A.vis_full ? 3 : A.focus == FOCUS_RIGHT ? A.list_shown ? 1 : 2 : tab_of[A.left];
     for (int i = 0; i < TABS; i++) {
         bool on = i == active;
+        if (i == 5 && !on) continue; /* the lyrics have keys but no permanent place */
         char t[32];
-        snprintf(t, sizeof t, " %d %s ", i + 1, tabs[i]);
+        snprintf(t, sizeof t, w < 84 && i == 3 ? " %d Visual " : " %d %s ", i + 1, tabs[i]);
         int n = str_width(t);
         A.hit.tabs[i] = (rect){x, 0, n, 1};
         if (x + n < w) scr_text(x, 0, n, t, on ? (style){TH.sel_fg, TH.sel_bg, ATTR_BOLD} : dim());
@@ -536,22 +712,27 @@ static void draw_last_row(int y, int w)
         scr_field(1, y, w - 2, A.toast, (style){A.toast_error ? TH.warn : TH.fg, TH.bg, A.toast_error ? ATTR_BOLD : 0});
     } else if (A.vis_full) {
         draw_hints(y, w, "v next style|t theme|f back|b off|Space pause|n/p track|\xe2\x86\x90/\xe2\x86\x92 seek|+/- volume|? help");
-    } else if (A.focus == FOCUS_QUEUE) {
-        draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
+    } else if (A.focus == FOCUS_RIGHT && !A.list_shown) {
+        draw_hints(y, w, A.edit_path ? "Enter play|d remove|a to the open list|J/K move|x mark|S sort|O playlist|u undo|/ find|C clear|? help|q quit"
+                                     : "Enter play|d remove|J/K move|x mark|S sort|w save|P to playlist|u undo|/ find|C clear|? help|q quit");
+    } else if (A.focus == FOCUS_RIGHT && !A.edit_auto) {
+        draw_hints(y, w, "Enter play|d remove|J/K move|x mark|S sort|u undo|a to queue|O queue|\xe2\x86\x90 files|Bksp close|? help");
+    } else if (A.focus == FOCUS_RIGHT) {
+        draw_hints(y, w, A.edit_auto == AUTO_FAVOURITES ? "Enter play|d remove|x mark|a to queue|P to playlist|O queue|\xe2\x86\x90 files|Bksp close|/ find|? help"
+                                                        : "Enter play|* favourite|x mark|a to queue|P to playlist|O queue|\xe2\x86\x90 files|Bksp close|/ find|? help");
     } else if (A.left == LEFT_FILES) {
-        draw_hints(y, w, "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|5 search|o path|v style|t theme|? help|q quit");
+        draw_hints(y, w, app_target() ? "a add to the list|u undo|x mark|O queue|Enter play|i next up|/ find|N names|8 library|? help|q quit"
+                                      : "Enter play|a add|A play folder|i next up|P to playlist|x mark|/ find|5 search|8 library|o path|N names|? help|q quit");
+    } else if (A.left == LEFT_LIBRARY) {
+        draw_hints(y, w, app_target() ? "\xe2\x86\x92 open|\xe2\x86\x90 back|a add to the list|u undo|x mark|O queue|A play|i next up|/ find|? help|q quit"
+                                      : "\xe2\x86\x92 open|\xe2\x86\x90 back|a add|A play|i next up|P to playlist|x mark|/ find|5 search|? help|q quit");
     } else if (A.left == LEFT_SEARCH || A.left == LEFT_RADIO) {
         draw_hints(y, w, "/ search|Enter play|a add|i next up|P to playlist|x mark|\xe2\x86\x90 files|? help|q quit");
     } else if (A.left == LEFT_PLAYLISTS) {
-        draw_hints(y, w, "Enter play|\xe2\x86\x92 edit|a add to queue|N new|R rename|d delete|/ find|? help|q quit");
-    } else if (A.left == LEFT_LYRICS) {
+        draw_hints(y, w, "Enter play|\xe2\x86\x92 open|a add all|N new|R rename|d delete|/ find|? help|q quit");
+    } else {
         draw_hints(y, w, A.lyrics.synced ? "\xe2\x86\x91/\xe2\x86\x93 look around|Enter play from here|Esc follow|/ find|\xe2\x86\x90 files|? help|q quit"
                                          : "\xe2\x86\x91/\xe2\x86\x93 scroll|/ find|\xe2\x86\x90 files|? help|q quit");
-    } else if (A.edit_auto) {
-        draw_hints(y, w, A.edit_auto == AUTO_FAVOURITES ? "\xe2\x86\x90 back|Enter play|d remove|x mark|a add to queue|P to playlist|/ find|? help"
-                                                        : "\xe2\x86\x90 back|Enter play|* favourite|x mark|a add to queue|P to playlist|/ find|? help");
-    } else {
-        draw_hints(y, w, "\xe2\x86\x90 back|Enter play|d remove|J/K move|x mark|S sort|u undo|a add to queue|? help");
     }
 }
 
@@ -664,6 +845,7 @@ void draw_all(float dt)
     int w = term_width(), h = term_height();
     scr_clear(normal());
     memset(&A.hit, 0, sizeof A.hit);
+    memset(A.hit.rows, -1, sizeof A.hit.rows);
     A.vis_alive = false;
     if (w < 24 || h < 8) {
         scr_text(0, 0, w, "Terminal too small", normal());
@@ -683,11 +865,11 @@ void draw_all(float dt)
         if (w >= MIN_TWO_PANELS) {
             int lw = w * 2 / 5;
             draw_left((rect){0, lists.y, lw, lists.h});
-            draw_queue((rect){lw, lists.y, w - lw, lists.h});
+            draw_right((rect){lw, lists.y, w - lw, lists.h});
         } else if (A.focus == FOCUS_LEFT) {
             draw_left(lists);
         } else {
-            draw_queue(lists);
+            draw_right(lists);
         }
         if (strip) {
             rect r = {0, lists.y + lists.h, w, strip};
